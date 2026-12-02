@@ -1,329 +1,425 @@
---@name Sobachatina - procedural quadruped
+--@name Sobachatina
 --@author Andrii209
 --@server
 --@model models/spacecode/sfchip.mdl
 
--- Автономный компаньон: следует за владельцем, без WASD.
--- Реактивный контроллер с памятью поворота, не обученная нейросеть.
--- Wire: Hold=1 остановка, HideRig=1 скрыть каркас (по умолчанию виден).
--- Body, FL/FR/RL/RR + Upper/Lower/Knee/Foot: входы ENTITY.
--- Подайте свой prop_physics через Wire Entity Marker / Constant Value ENTITY.
--- FL=передняя левая, FR=передняя правая, RL/RR=задние.
--- Hold=1: расставьте пропы на каркасе, затем подключите их к нужным входам.
--- Положение и угол относительно сегмента сохраняются при подключении.
--- Для нового смещения отключите вход и подключите снова. Один проп на вход;
--- составной декор предварительно объедините в один проп. Не приваривайте к миру.
--- Пропы замораживаются и двигаются кинематически, без parenting/удаления.
--- Отключение/удаление чипа восстанавливает подвижность подключённых пропов.
--- Каркас не несёт физическую нагрузку. Обход локальный, без navmesh/телепорта.
--- Стандартная модель Starfall; цвет чипа задаёт сам Starfall. Нужен Wiremod.
+-- Wire: Hold=1 стоять; HideRig=1 скрыть каркас.
+-- ENTITY: Body, FL/FR/RL/RR + Upper/Lower/Knee/Foot.
+-- Пример: FLUpper — верх передней левой ноги. Проп СРАЗУ ставится
+-- центром в центр сегмента, ось X вдоль него. Старое смещение не сохраняется.
+-- Подключайте свои prop_physics через Entity Marker; без weld к миру.
+-- Отключение входа/удаление чипа освобождает проп, не удаляет его.
+-- Поиск A* по поверхности, без navmesh; ограничен searchNodes/gridRadius.
+-- Не умеет прыгать, лазить и проходить произвольные многоэтажные лабиринты.
+-- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
     upper = 43, lower = 43, height = 66,
     hipX = 27, hipY = 26, stanceY = 34,
-    speed = 65, sprint = 100, turnSpeed = 65,
-    stepDistance = 23, stepTime = 0.26, stepLift = 16,
-    traceUp = 40, traceDown = 110, maxGroundChange = 20,
-    followDistance = 115, personalSpace = 65, senseRange = 1000,
-    avoidRange = 95, tick = 1 / 30
+    speed = 65, sprint = 90, turnSpeed = 110,
+    stepDistance = 15, stepTime = 0.28, stepLift = 15,
+    kneeDirection = 1, -- +1 сгиб вперёд; -1 обратно
+    followDistance = 110, senseRange = 1800,
+    cell = 64, halfWidth = 44, maxGroundChange = 18,
+    searchNodes = 650, gridRadius = 22,
+    tick = 0.05, navTick = 0.02, navBudget = 0.0006,
+    navSlices = 8, repathDelay = 0.8
 }
 local body, pilot = chip(), owner()
 local cube = "models/hunter/blocks/cube025x025x025.mdl"
-local yellow, dark = Color(235, 175, 30), Color(35, 40, 45)
-local up = Vector(0, 0, 1)
-local legs, filter = {}, {body, pilot}
+local up, zero, zeroAngle = Vector(0, 0, 1), Vector(0, 0, 0), Angle(0, 0, 0)
 local pos, yaw = body:getPos(), body:getAngles().y
-local ready = false
-local desire, steerMemory, curiosity = 0, 0, 0
-local nextDecision, idleUntil, idleYaw = 0, 0, yaw
-local blockedUntil, escapeSign = 0, 1
-local lastTime = timer.curtime()
-local group = 1
-local step = nil
-
--- Reach-clamped analytic IK. Project the bend pole onto the target plane.
-local function solveIK(hip, foot, pole)
-    local delta = foot - hip
-    local raw = delta:getLength()
-    local direction = raw > 0.0001 and delta / raw or Vector(0, 0, -1)
-    local distance = math.clamp(raw, math.abs(C.upper - C.lower) + 0.01,
-        C.upper + C.lower - 0.01)
-    local bend = pole - direction * pole:dot(direction)
-    if bend:getLength() < 0.001 then
-        local fallback = math.abs(direction.z) < 0.9 and up or Vector(0, 1, 0)
-        bend = fallback - direction * fallback:dot(direction)
-    end
-    bend = bend:getNormalized()
-    local along = (C.upper ^ 2 - C.lower ^ 2 + distance ^ 2) / (2 * distance)
-    local height = math.sqrt(math.max(0, C.upper ^ 2 - along ^ 2))
-    return hip + direction * along + bend * height, hip + direction * distance
-end
-
-local function world(v, p, a)
-    return localToWorld(v, Angle(0, 0, 0), p, a)
-end
-
-local function ground(p)
-    local tr = trace.line(p + up * C.traceUp, p - up * C.traceDown, filter)
-    if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.65 then
-        return tr.HitPos + up * 2
-    end
-end
-
+local legs, anchors, bindings, requested = {}, {Body = body}, {}, {}
+local filter, filterDirty = {body, pilot}, true
+local ready, hold, hidden, dirty = false, false, false, true
+local route, routeIndex, navTask, planGoal = nil, 1, nil, nil
+local cancelSearch = false
+local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
+local group, step, velocity = 1, nil, zero
+local h = C.halfWidth
+local hullMin, hullMax = Vector(-h, -h, -C.height + 5), Vector(h, h, 16)
+local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
+local directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}}
+local portNames, portTypes = {"Hold", "HideRig", "Body"}, {"NORMAL", "NORMAL", "ENTITY"}
+local suffixes = {"Upper", "Lower", "Knee", "Foot"}
 for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1, 1, 2, "RL"}}) do
-    legs[i] = {
+    local leg = {
         hip = Vector(spec[1] * C.hipX, spec[2] * C.hipY, -15),
         home = Vector(spec[1] * C.hipX, spec[2] * C.stanceY, -C.height),
         group = spec[3], name = spec[4], parts = {}
     }
-end
-
-local function neutral(leg, p, a)
-    return world(leg.home, p, a)
-end
-
-local function beam(holo, a, b, thickness)
-    holo:setPos((a + b) * 0.5)
-    holo:setAngles((b - a):getAngle())
-    holo:setSize(Vector(math.max(0.01, (b - a):getLength()), thickness, thickness))
-end
-
-local bindings, frames, rejected = {}, {}, {}
-local portNames, portTypes = {"Hold", "HideRig", "Body"}, {"NORMAL", "NORMAL", "ENTITY"}
-for _, leg in ipairs(legs) do
-    for _, part in ipairs({"Upper", "Lower", "Knee", "Foot"}) do
-        portNames[#portNames + 1] = leg.name .. part
+    legs[i] = leg
+    for _, suffix in ipairs(suffixes) do
+        portNames[#portNames + 1] = leg.name .. suffix
         portTypes[#portTypes + 1] = "ENTITY"
     end
 end
 wire.adjustInputs(portNames, portTypes)
 
-local function detach(name)
-    local binding = bindings[name]
-    if not binding then return end
-    if binding.ent:isValid() then
-        pcall(function() binding.ent:setFrozen(binding.frozen) end)
-    end
-    bindings[name] = nil
-end
-
-local function updateProps()
-    -- Rebuild filters so disconnected props cease being ignored by traces.
+local function rebuildFilter()
+    if not filterDirty then return end
     filter = {body, pilot}
     for _, leg in ipairs(legs) do
-        for _, h in ipairs(leg.parts) do filter[#filter + 1] = h end
+        for _, part in ipairs(leg.parts) do filter[#filter + 1] = part end
     end
-    local used = {}
-    for _, name in ipairs(portNames) do
-        local frame = frames[name]
-        if frame then
-            local ent = wire.ports[name]
-            if not wire.isConnected(body, name) then ent = nil end
-            local valid = ent and ent:isValid() and ent ~= body
-                and ent:getClass() == "prop_physics" and ent:getOwner() == pilot
-                and not used[ent]
-            if valid then used[ent] = true end
-            local binding = bindings[name]
-            if binding and (not valid or binding.ent ~= ent) then detach(name); binding = nil end
-            if not valid then rejected[name] = nil end
-            if valid and not binding and rejected[name] ~= ent then
-                local ok, result = pcall(function()
-                    local phys = ent:getPhysicsObject()
-                    if not phys:isValid() then error("No physics object") end
-                    if ent:getParent():isValid() then error("Unparent the prop first") end
-                    local lp, la = worldToLocal(ent:getPos(), ent:getAngles(), frame.p, frame.a)
-                    local saved = {ent = ent, p = lp, a = la, frozen = not phys:isMoveable()}
-                    ent:setFrozen(true)
-                    return saved
-                end)
-                if ok then bindings[name] = result; binding = result
-                else
-                    rejected[name] = ent
-                    print("Wire " .. name .. ": " .. tostring(result) .. "; reconnect to retry")
-                end
-            end
-            if binding and binding.ent:isValid() then
-                local p, a = localToWorld(binding.p, binding.a, frame.p, frame.a)
-                binding.ent:setPos(p)
-                binding.ent:setAngles(a)
-                filter[#filter + 1] = binding.ent
-            end
+    for _, binding in pairs(bindings) do
+        if binding.ent:isValid() then filter[#filter + 1] = binding.ent end
+    end
+    filterDirty = false
+end
+
+local function detach(name)
+    local b = bindings[name]
+    if not b then return end
+    if b.ent:isValid() then
+        pcall(function()
+            local p, a = b.ent:getPos(), b.ent:getAngles()
+            b.ent:setParent(nil)
+            b.ent:setPos(p)
+            b.ent:setAngles(a)
+            b.ent:setFrozen(b.frozen)
+        end)
+    end
+    bindings[name], filterDirty = nil, true
+end
+
+local function attach(name, ent)
+    local anchor = anchors[name]
+    if not anchor then return end
+    if bindings[name] and bindings[name].ent == ent then return end
+    detach(name)
+    if not ent or not ent:isValid() then return end
+    if ent == body or ent:getClass() ~= "prop_physics" or ent:getOwner() ~= pilot then
+        print(name .. ": нужен ваш prop_physics")
+        return
+    end
+    for _, b in pairs(bindings) do
+        if b.ent == ent then print("Один проп нельзя подключить к двум сегментам"); return end
+    end
+    local frozen
+    local ok, err = pcall(function()
+        local phys = ent:getPhysicsObject()
+        if not phys:isValid() then error("No physics object") end
+        if ent:getParent():isValid() then error("Unparent prop first") end
+        frozen = not phys:isMoveable()
+        ent:setFrozen(true)
+        ent:setParent(anchor)
+        -- Snap, NOT worldToLocal(oldPosition): follows automatically thereafter.
+        ent:setPos(anchor:getPos())
+        ent:setAngles(anchor:getAngles())
+    end)
+    if ok then
+        bindings[name] = {ent = ent, frozen = frozen}
+        filterDirty = true
+        cancelSearch, route, nextPlan = true, nil, 0
+    else
+        pcall(function()
+            ent:setParent(nil)
+            if frozen ~= nil then ent:setFrozen(frozen) end
+        end)
+        print(name .. ": " .. tostring(err))
+    end
+end
+
+local function setHidden(value)
+    if hidden == value then return end
+    hidden = value
+    for _, leg in ipairs(legs) do
+        for i, part in ipairs(leg.parts) do
+            part:setColor(i == 1 and Color(235, 175, 30, hidden and 0 or 255)
+                or Color(35, 40, 45, hidden and 0 or 255))
         end
     end
 end
 
-hook.add("removed", "releaseProps", function()
+hook.add("input", "ports", function(name, value)
+    if name == "Hold" then
+        hold = value ~= 0
+        if hold then cancelSearch, route = true, nil end
+    elseif name == "HideRig" then
+        if ready then setHidden(value ~= 0) end
+    else
+        requested[name] = value
+        if ready then attach(name, value) end
+    end
+end)
+hook.add("removed", "release", function()
+    -- Runs before Starfall deletes its holograms, so user props survive cleanup.
     for name in pairs(bindings) do detach(name) end
 end)
 
-local function drawRig()
-    local a = Angle(0, yaw, 0)
-    -- Negative forward bends the primary joints toward the rear of the body.
-    local pole = -a:getForward()
-    frames.Body = {p = pos, a = a}
-    local hidden = wire.ports.HideRig ~= 0
+local function world(v, p, a)
+    return localToWorld(v, zeroAngle, p, a)
+end
+local function ground(p, sliced)
+    local tr = trace.line(p + up * 24, p - up * 42, filter)
+    if sliced then coroutine.yield() end
+    if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.75 then return tr.HitPos + up * 2 end
+end
+local function clear(a, b, sliced)
+    local tr = trace.hull(a, b, hullMin, hullMax, filter)
+    if sliced then coroutine.yield() end
+    return not tr.Hit and not tr.StartSolid
+end
+local function support(p, sliced)
+    local minZ, maxZ, total = math.huge, -math.huge, 0
+    for _, sample in ipairs(samples) do
+        local g = ground(Vector(p.x + sample[1], p.y + sample[2], p.z - C.height), sliced)
+        if not g then return end
+        minZ, maxZ = math.min(minZ, g.z), math.max(maxZ, g.z)
+        total = total + g.z
+    end
+    if maxZ - minZ > C.maxGroundChange then return end
+    return Vector(p.x, p.y, total / #samples + C.height)
+end
+
+-- Binary heap: no full sort/linear scan of the A* open set.
+local function push(heap, node, score)
+    local item, i = {node = node, score = score, g = node.g}, #heap + 1
+    while i > 1 do
+        local parent = math.floor(i / 2)
+        if heap[parent].score <= score then break end
+        heap[i], i = heap[parent], parent
+    end
+    heap[i] = item
+end
+local function pop(heap)
+    local first, last = heap[1], table.remove(heap)
+    if #heap == 0 then return first end
+    local i = 1
+    while i * 2 <= #heap do
+        local child = i * 2
+        if child < #heap and heap[child + 1].score < heap[child].score then child = child + 1 end
+        if heap[child].score >= last.score then break end
+        heap[i], i = heap[child], child
+    end
+    heap[i] = last
+    return first
+end
+local function flatDistance(a, b)
+    local x, y = a.x - b.x, a.y - b.y
+    return math.sqrt(x * x + y * y)
+end
+
+local function startPlan(goal)
+    local origin = pos
+    cancelSearch = false
+    planGoal = goal
+    route, routeIndex = nil, 1
+    navTask = coroutine.wrap(function()
+        local start = {x = 0, y = 0, p = origin, g = 0}
+        local nodes, heap, expanded = {["0:0"] = start}, {}, 0
+        push(heap, start, flatDistance(origin, goal))
+        while #heap > 0 and expanded < C.searchNodes do
+            if cancelSearch then navTask = nil; return end
+            local item = pop(heap)
+            local n = item.node
+            if not n.closed and item.g == n.g then
+                n.closed, expanded = true, expanded + 1
+                if flatDistance(n.p, goal) <= C.followDistance and math.abs(n.p.z - C.height - goal.z) < 40 then
+                    local reverse = {}
+                    while n.parent do reverse[#reverse + 1] = n.p; n = n.parent end
+                    route = {}
+                    for i = #reverse, 1, -1 do route[#route + 1] = reverse[i] end
+                    navTask = nil
+                    return
+                end
+                for _, d in ipairs(directions) do
+                    if cancelSearch then navTask = nil; return end
+                    local x, y = n.x + d[1], n.y + d[2]
+                    if math.abs(x) <= C.gridRadius and math.abs(y) <= C.gridRadius then
+                        local key = x .. ":" .. y
+                        local node = nodes[key]
+                        if node == nil then
+                            local p = support(Vector(origin.x + x * C.cell, origin.y + y * C.cell, n.p.z), true)
+                            node = p and {x = x, y = y, p = p, g = math.huge} or false
+                            nodes[key] = node
+                        end
+                        if node and not node.closed and math.abs(node.p.z - n.p.z) <= C.maxGroundChange then
+                            local cost = n.g + C.cell + math.abs(node.p.z - n.p.z) * 2
+                            if cost < node.g then
+                                -- Mid-edge footprint: do not connect nodes across a gap.
+                                local mid = support((n.p + node.p) * 0.5, true)
+                                if mid and clear(n.p, node.p, true) then
+                                    node.g, node.parent = cost, n
+                                    push(heap, node, cost + math.max(0, flatDistance(node.p, goal) - C.followDistance))
+                                end
+                            end
+                        end
+                    end
+                    coroutine.yield() -- bounded work even when all neighbours are cached
+                end
+            end
+            coroutine.yield()
+        end
+        navTask = nil
+        nextPlan = timer.curtime() + 2 -- don't repeatedly exhaust search on an unreachable goal
+    end)
+end
+
+timer.create("planner", C.navTick, 0, function()
+    if not navTask then return end
+    local budget = math.min(C.navBudget, cpuMax() * 0.15)
+    local stop = cpuUsed() + budget
+    -- Each resume does at most one trace (or a small heap/graph operation).
+    for _ = 1, C.navSlices do
+        if not navTask or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
+        navTask()
+    end
+end)
+
+local function solveIK(hip, foot, pole)
+    local delta = foot - hip
+    local length = delta:getLength()
+    local dir = length > 0.001 and delta / length or Vector(0, 0, -1)
+    local distance = math.clamp(length, math.abs(C.upper - C.lower) + 0.01, C.upper + C.lower - 0.01)
+    local bend = pole - dir * pole:dot(dir)
+    if bend:getLengthSqr() < 0.00001 then bend = Vector(0, 1, 0) - dir * dir.y end
+    bend = bend:getNormalized()
+    local along = (C.upper * C.upper - C.lower * C.lower + distance * distance) / (2 * distance)
+    local knee = hip + dir * along + bend * math.sqrt(math.max(0, C.upper * C.upper - along * along))
+    return knee, hip + dir * distance
+end
+local function drawRig(a)
+    local pole = a:getForward() * C.kneeDirection
     for _, leg in ipairs(legs) do
         local hip = world(leg.hip, pos, a)
         local knee, foot = solveIK(hip, leg.foot, pole)
-        beam(leg.parts[1], hip, knee, 5)
-        beam(leg.parts[2], knee, foot, 3.5)
-        leg.parts[3]:setPos(knee)
-        leg.parts[3]:setAngles(a)
-        leg.parts[4]:setPos(foot)
-        leg.parts[4]:setAngles(a)
-        frames[leg.name .. "Upper"] = {p = (hip + knee) * 0.5, a = (knee - hip):getAngle()}
-        frames[leg.name .. "Lower"] = {p = (knee + foot) * 0.5, a = (foot - knee):getAngle()}
-        frames[leg.name .. "Knee"] = {p = knee, a = a}
-        frames[leg.name .. "Foot"] = {p = foot, a = a}
-        if leg.hidden ~= hidden then
-            for i, h in ipairs(leg.parts) do
-                local color = i == 1 and yellow or dark
-                h:setColor(Color(color.r, color.g, color.b, hidden and 0 or 255))
-            end
-            leg.hidden = hidden
-        end
+        -- Constant link lengths: scale only once at construction, never per frame.
+        leg.parts[1]:setPos((hip + knee) * 0.5)
+        leg.parts[1]:setAngles((knee - hip):getAngle())
+        leg.parts[2]:setPos((knee + foot) * 0.5)
+        leg.parts[2]:setAngles((foot - knee):getAngle())
+        -- Knee/foot are static children of links, with no per-frame setters.
     end
-    updateProps()
 end
 
--- Queue creation to respect the server's hologram spawn burst/rate limits.
--- Four parts per leg, 16 holograms total. No physical props or constraints.
 local nextPart = 0
 timer.create("build", 0.1, 0, function()
     if not hologram.canSpawn() then return end
-    local li = math.floor(nextPart / 4) + 1
-    local part = nextPart % 4 + 1
-    local h = hologram.create(pos, Angle(0, yaw, 0), cube)
-    h:setColor(part == 1 and yellow or dark)
-    h:setSize(part == 3 and Vector(8, 8, 8) or Vector(7, 7, 4))
-    h:setParent(body)
-    legs[li].parts[part] = h
-    filter[#filter + 1] = h
+    local li, part = math.floor(nextPart / 4) + 1, nextPart % 4 + 1
+    local leg = legs[li]
+    local entity = hologram.create(pos, zeroAngle, cube)
+    entity:setSize(part == 1 and Vector(C.upper, 5, 5)
+        or part == 2 and Vector(C.lower, 3.5, 3.5)
+        or part == 3 and Vector(8, 8, 8) or Vector(7, 7, 4))
+    entity:setColor(part == 1 and Color(235, 175, 30) or Color(35, 40, 45))
+    if part <= 2 then
+        entity:setParent(body)
+    else
+        local parent = leg.parts[part == 3 and 1 or 2]
+        local length = part == 3 and C.upper or C.lower
+        entity:setParent(parent)
+        entity:setPos(parent:localToWorld(Vector(length / 2, 0, 0)))
+        entity:setAngles(parent:getAngles())
+    end
+    leg.parts[part], anchors[leg.name .. suffixes[part]] = entity, entity
+    filterDirty = true
     nextPart = nextPart + 1
     if nextPart ~= 16 then return end
     timer.remove("build")
+    rebuildFilter()
     body:setFrozen(true)
-    body:setAngles(Angle(0, yaw, 0))
-    -- Start above the floor rather than burying the legs under the spawn point.
     local floor = ground(pos)
     if floor then pos.z = floor.z + C.height end
+    local a = Angle(0, yaw, 0)
     body:setPos(pos)
-    for _, leg in ipairs(legs) do
-        local home = neutral(leg, pos, Angle(0, yaw, 0))
-        leg.foot = ground(home) or home
+    body:setAngles(a)
+    for _, l in ipairs(legs) do
+        local home = world(l.home, pos, a)
+        l.foot = ground(home) or home
     end
+    drawRig(a)
     ready = true
+    hold = wire.ports.Hold ~= 0
+    setHidden(wire.ports.HideRig ~= 0)
+    for name in pairs(anchors) do attach(name, requested[name] or wire.ports[name]) end
     lastTime = timer.curtime()
-    drawRig()
 end)
 
-hook.add("think", "walk", function()
+timer.create("walk", C.tick, 0, function()
     if not ready then return end
     local now = timer.curtime()
-    if now - lastTime < C.tick then return end
-    local dt = math.min(now - lastTime, 0.05)
+    local dt = math.min(now - lastTime, 0.1)
     lastTime = now
     if not pilot:isValid() then
+        cancelSearch, route = true, nil
         for name in pairs(bindings) do detach(name) end
         return
     end
-    -- Slow decisions + smoothed drives produce continuous reactive behaviour.
-    -- Sensors: owner distance/bearing, forward/side clearance and foot support.
-    local offset = pilot:getPos() - pos
-    offset.z = 0
-    local distance = offset:getLength()
-    local awake = pilot:isAlive() and distance < C.senseRange and wire.ports.Hold == 0
-    if now >= nextDecision then
-        nextDecision = now + 0.2
-        curiosity = math.clamp(curiosity + math.random(-10, 10) * 0.015, -1, 1)
-        if now >= idleUntil then
-            idleUntil = now + math.random(3, 7)
-            idleYaw = yaw + curiosity * 55
+    rebuildFilter()
+    local goal = pilot:getPos()
+    local distance = flatDistance(pos, goal)
+    local awake = not hold and pilot:isAlive() and distance < C.senseRange
+    if not awake then cancelSearch, route = true, nil end
+    if awake then
+        if planGoal and flatDistance(goal, planGoal) > C.cell * 1.5 and now >= nextPlan then
+            cancelSearch, route = true, nil
+        end
+        if not route and not navTask and distance > C.followDistance + 15 and now >= nextPlan then
+            startPlan(goal)
+            nextPlan = now + C.repathDelay
         end
     end
-    local targetYaw = distance > C.followDistance and offset:getAngle().y or idleYaw
-    if distance < C.personalSpace and distance > 1 then targetYaw = offset:getAngle().y + 180 end
-    local function clearance(angle)
-        local dir = Angle(0, angle, 0):getForward()
-        local tr = trace.hull(pos, pos + dir * C.avoidRange,
-            Vector(-18, -18, -16), Vector(18, 18, 16), filter)
-        local ahead = pos + dir * 45
-        local floor = ground(ahead - up * C.height)
-        if not floor or math.abs(floor.z - (pos.z - C.height)) > C.maxGroundChange then return 0 end
-        return tr.StartSolid and 0 or tr.Fraction
-    end
-    local front = clearance(yaw)
-    local left, right = clearance(yaw + 55), clearance(yaw - 55)
-    local avoidance = (left - right) * 100 * (1 - front)
-    if front < 0.3 and now >= blockedUntil then
-        escapeSign = left == right and escapeSign or (left > right and 1 or -1)
-        blockedUntil = now + 1.1
-    end
-    local error = math.angleDifference(targetYaw, yaw)
-    if now < blockedUntil then error = escapeSign * 100 else error = error + avoidance end
-    local turnGoal = awake and math.clamp(error / 45, -1, 1) or 0
-    steerMemory = math.approach(steerMemory, turnGoal, dt * 4)
-    local newYaw = yaw + steerMemory * C.turnSpeed * dt
-    local wantsMove = distance > C.followDistance + 15 or distance < C.personalSpace
-    local drive = awake and wantsMove and math.clamp((distance - C.followDistance) / 100, 0.25, 1) or 0
-    if math.abs(error) > 65 or front < 0.3 then drive = 0 end
-    desire = math.approach(desire, drive, dt * 2)
-    if not awake then desire = 0 end
-    local speed = distance > 300 and C.sprint or C.speed
-    local a = Angle(0, newYaw, 0)
-    local candidate = pos + a:getForward() * (desire * speed * dt)
-
-    -- Only advance if every nominal foothold has walkable, nearby support.
-    local sum, supported = 0, true
-    for i, leg in ipairs(legs) do
-        local target = ground(neutral(leg, candidate, a))
-        if not target or math.abs(target.z - (pos.z - C.height)) > C.maxGroundChange then
-            supported = false
-            break
+    velocity = zero
+    local changed = dirty
+    dirty = false
+    if route and route[routeIndex] then
+        local target = route[routeIndex]
+        local delta = target - pos
+        local planar = flatDistance(pos, target)
+        local desiredYaw = planar > 0.01 and delta:getAngle().y or yaw
+        local newYaw = math.approachAngle(yaw, desiredYaw, C.turnSpeed * dt)
+        if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
+        -- Rotate independently: a missing foothold must not prevent turning away.
+        if planar < 4 then
+            routeIndex = routeIndex + 1
+            if not route[routeIndex] then route = nil end
+        elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 40 then
+            local speed = distance > 300 and C.sprint or C.speed
+            local fraction = math.min(1, speed * dt / planar)
+            local candidate = pos + delta * fraction
+            local safe = true
+            if now >= nextSupport then
+                -- Revalidate terrain ahead against moved/deleted props.
+                local ahead = pos + delta * math.min(1, 18 / planar)
+                safe = support(ahead, false) ~= nil
+                nextSupport = now + 0.1
+            end
+            if safe and clear(pos, candidate, false) then
+                velocity = (candidate - pos) / dt
+                pos, changed = candidate, true
+            else
+                route, cancelSearch, nextPlan = nil, true, now + 0.15
+            end
         end
-        sum = sum + target.z
+        if distance < C.followDistance then route = nil end
     end
-    if supported then
-        candidate.z = math.approach(pos.z, sum / 4 + C.height, 35 * dt)
-        -- Conservative axis-aligned hull: blocks the chip core, not the visual legs.
-        local mins, maxs = body:obbMins(), body:obbMaxs()
-        local radius = math.max(math.abs(mins.x), math.abs(maxs.x), math.abs(mins.y), math.abs(maxs.y))
-        local hit = trace.hull(pos, candidate, Vector(-radius, -radius, mins.z),
-            Vector(radius, radius, maxs.z), filter)
-        if not hit.Hit and not hit.StartSolid then
-            pos, yaw = candidate, newYaw
-        end
-    end
-    -- Recalculate targets using the ACCEPTED body transform, even when blocked.
-    a = Angle(0, yaw, 0)
+    if not changed and not step then return end -- idle: no IK/entity writes/traces
+    local a = Angle(0, yaw, 0)
     if not step then
         local needed = false
         for _, leg in ipairs(legs) do
-            if (leg.foot - neutral(leg, pos, a)):getLength() > C.stepDistance then needed = true end
+            if (leg.foot - world(leg.home, pos, a)):getLengthSqr() > C.stepDistance * C.stepDistance then needed = true end
         end
         if needed then
-            local pending = {start = now, legs = {}}
+            local entries = {}
             for _, leg in ipairs(legs) do
                 if leg.group == group then
-                    local target = ground(neutral(leg, pos, a))
-                    if target then
-                        pending.legs[#pending.legs + 1] = {leg = leg, from = leg.foot, to = target}
-                    end
+                    -- Land ahead of the body, rather than chasing a point behind it.
+                    local target = ground(world(leg.home, pos, a) + velocity * (C.stepTime * 0.5))
+                    if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
-            if #pending.legs == 2 then step = pending end
+            if #entries == 2 then step = {start = now, entries = entries}
+            else group = 3 - group end
         end
     end
     if step then
         local t = math.clamp((now - step.start) / C.stepTime, 0, 1)
-        local smooth = t * t * (3 - 2 * t)
-        for _, entry in ipairs(step.legs) do
-            entry.leg.foot = entry.from + (entry.to - entry.from) * smooth
-                + up * (math.sin(t * math.pi) * C.stepLift)
-        end
-        if t == 1 then step = nil; group = 3 - group end
+        local smooth, lift = t * t * (3 - 2 * t), up * (math.sin(t * math.pi) * C.stepLift)
+        for _, e in ipairs(step.entries) do e.leg.foot = e.from + (e.to - e.from) * smooth + lift end
+        if t == 1 then step, group, dirty = nil, 3 - group, true end
     end
-    -- This moves the actual processor, not a stand-in body hologram.
-    body:setPos(pos)
-    body:setAngles(a)
-    drawRig()
+    if changed then body:setPos(pos); body:setAngles(a) end
+    drawRig(a)
 end)
