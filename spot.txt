@@ -10,21 +10,25 @@
 -- Подключайте свои prop_physics через Entity Marker; без weld к миру.
 -- Отключение входа/удаление чипа освобождает проп, не удаляет его.
 -- A*: 8 направлений + проверяемое сглаживание; дальние цели — по участкам.
--- Пропы и каркас БЕЗ parenting; HideRig не скрывает подключённые пропы.
+-- Пропы parent к сегменту с LocalPos/Angles=0; физган пропа заблокирован.
+-- При отключении parent и блокировка снимаются; каркас остаётся в мировых координатах.
 -- Физган: переносите чип, после отпускания стойка строится на новом месте.
--- Не умеет прыгать, лазить и проходить произвольные многоэтажные лабиринты.
+-- Прыгает по проверенной дуге через небольшие препятствия/разрывы.
+-- Прыжки кинематические, без navmesh; произвольные лабиринты не гарантируются.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
     upper = 43, lower = 43, height = 66,
     hipX = 27, hipY = 26, stanceY = 34,
-    speed = 65, sprint = 90, turnSpeed = 110,
+    speed = 65, sprint = 170, turnSpeed = 150,
+    runStart = 450, runStop = 240, acceleration = 180,
+    directStep = 128, jumpRange = 256, jumpHeight = 105, jumpTime = 0.85,
     stepDistance = 23, stepTime = 0.26, stepLift = 16,
     kneeDirection = -1, -- прежняя походка: сгиб назад, стопы закреплены в мире
     followDistance = 110, horizon = 640,
     cell = 64, halfWidth = 44, maxGroundChange = 18,
     searchNodes = 650, gridRadius = 22,
     tick = 0.05, navTick = 0.02, navBudget = 0.0006,
-    navSlices = 8, repathDelay = 0.8
+    navSlices = 16, repathDelay = 0.8
 }
 local body, pilot = chip(), owner()
 local cube = "models/hunter/blocks/cube025x025x025.mdl"
@@ -39,6 +43,8 @@ local route, routeIndex, navTask, planGoal = nil, 1, nil, nil
 local cancelSearch = false
 local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
 local group, step = 1, nil
+local running, moveSpeed, jump, routeJump = false, 0, nil, nil
+local nextJump = 0
 local h = C.halfWidth
 local hullMin, hullMax = Vector(-h, -h, -C.height + 5), Vector(h, h, 16)
 local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
@@ -77,6 +83,8 @@ local function detach(name)
     if b.ent:isValid() then
         pcall(function()
             local p, a = b.ent:getPos(), b.ent:getAngles()
+            b.ent:setParent(nil)
+            b.ent:disablePhysgun(false)
             b.ent:setPos(p)
             b.ent:setAngles(a)
             b.ent:setFrozen(b.frozen)
@@ -106,10 +114,14 @@ local function attach(name, ent)
         if ent:getParent():isValid() then error("Unparent prop first") end
         frozen = not phys:isMoveable()
         ent:setFrozen(true)
-        -- Never parent user props to a scaled/hidden hologram.
+        -- Snap BEFORE parenting so Starfall's stored parent transform is zero too.
         local frame = frames[name]
         ent:setPos(frame.p)
         ent:setAngles(frame.a)
+        ent:setParent(anchor)
+        ent:setLocalPos(zero)
+        ent:setLocalAngles(zeroAngle)
+        ent:disablePhysgun(true)
         local oldGroup = ent:getCollisionGroup()
         if pcall(function() ent:setNocollideAll(true) end) then collision = oldGroup end
     end)
@@ -119,6 +131,8 @@ local function attach(name, ent)
         cancelSearch, route, nextPlan = true, nil, 0
     else
         pcall(function()
+            ent:setParent(nil)
+            ent:disablePhysgun(false)
             if frozen ~= nil then ent:setFrozen(frozen) end
             if collision ~= nil then ent:setCollisionGroup(collision) end
         end)
@@ -126,17 +140,25 @@ local function attach(name, ent)
     end
 end
 
-local function updateProps()
+-- Only a slow integrity guard; no per-frame prop teleporting.
+timer.create("attachments", 0.5, 0, function()
     for name, binding in pairs(bindings) do
-        if binding.ent:isValid() then
-            local frame = frames[name]
-            binding.ent:setPos(frame.p)
-            binding.ent:setAngles(frame.a)
-        else
-            bindings[name], filterDirty = nil, true
-        end
+        local ent = binding.ent
+        if ent:isValid() then
+            local anchor = anchors[name]
+            if anchor:isValid() then
+                if ent:getParent() ~= anchor then
+                    ent:setPos(anchor:getPos())
+                    ent:setAngles(anchor:getAngles())
+                    ent:setParent(anchor)
+                    ent:setLocalPos(zero)
+                    ent:setLocalAngles(zeroAngle)
+                end
+                if not ent:isFrozen() then ent:setFrozen(true) end
+            else detach(name) end
+        else bindings[name], filterDirty = nil, true end
     end
-end
+end)
 
 local function setHidden(value)
     if hidden == value then return end
@@ -175,7 +197,7 @@ hook.add("onphysgunfreeze", "freeze", function(_, _, ent)
 end)
 
 hook.add("removed", "release", function()
-    -- User props are independent of hologram lifetime.
+    -- Detach BEFORE Starfall deletes its holograms, preserving user props.
     for name in pairs(bindings) do detach(name) end
 end)
 
@@ -244,7 +266,31 @@ local function flatDistance(a, b)
     return math.sqrt(x * x + y * y)
 end
 
-local function startPlan(goal)
+local function arcPoint(a, b, t)
+    return a + (b - a) * t + up * (4 * C.jumpHeight * t * (1 - t))
+end
+local function jumpLanding(origin, goal)
+    local distance = flatDistance(origin, goal)
+    if distance < 150 then return end
+    local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / distance
+    for length = 128, math.min(C.jumpRange, distance - C.followDistance + 32), 64 do
+        if cancelSearch then return end
+        local landing = support(origin + direction * length, true)
+        if landing and math.abs(landing.z - origin.z) <= C.maxGroundChange then
+            local last, valid = origin, true
+            local slices = math.max(12, math.ceil(length / 16))
+            for i = 1, slices do
+                if cancelSearch then return end
+                local point = arcPoint(origin, landing, i / slices)
+                if not clear(last, point, true) then valid = false; break end
+                last = point
+            end
+            if valid then return landing end
+        end
+    end
+end
+
+local function startPlan(goal, prefetch)
     local origin = pos
     cancelSearch = false
     planGoal = goal
@@ -256,8 +302,27 @@ local function startPlan(goal)
         destination = origin + direction * C.horizon
     end
     local tolerance = chunk and C.cell * 0.75 or C.followDistance
-    route, routeIndex = nil, 1
+    if not prefetch then route, routeIndex, routeJump = nil, 1, nil end
     navTask = coroutine.wrap(function()
+        -- Fast path: a short verified heading, not a complete grid search.
+        local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / math.max(distance, 0.001)
+        local probe = origin + direction * math.min(C.directStep, math.max(0, distance - C.followDistance))
+        local landing = support(probe, true)
+        if landing and corridor(origin, landing) and not cancelSearch then
+            route, routeIndex, routeJump = {landing}, 1, nil
+            route.direct = true
+            navTask = nil
+            return
+        end
+        if prefetch or cancelSearch then navTask = nil; return end
+        if timer.curtime() >= nextJump then
+            local target = jumpLanding(origin, goal)
+            if target and not cancelSearch then
+                route, routeIndex, routeJump = {target}, 1, {from = origin, to = target}
+                navTask = nil
+                return
+            end
+        end
         local start = {x = 0, y = 0, p = origin, g = 0}
         local nodes, heap, expanded = {["0:0"] = start}, {}, 0
         push(heap, start, flatDistance(origin, destination))
@@ -271,7 +336,7 @@ local function startPlan(goal)
                 if cancelSearch then navTask = nil; return end
                 -- Bounded lookahead, each trace yields to the planner budget.
                 local chosen = index
-                for candidate = math.min(#raw, index + 7), index + 1, -1 do
+                for candidate = math.min(#raw, index + 3), index + 1, -1 do
                     if corridor(from, raw[candidate]) then chosen = candidate; break end
                 end
                 result[#result + 1], from, index = raw[chosen], raw[chosen], chosen + 1
@@ -309,7 +374,7 @@ local function startPlan(goal)
                                 -- Mid-edge footprint: do not connect nodes across a gap.
                                 if corridor(n.p, node.p) then
                                     node.g, node.parent = cost, n
-                                    push(heap, node, cost + math.max(0, flatDistance(node.p, destination) - tolerance))
+                                    push(heap, node, cost + 1.8 * math.max(0, flatDistance(node.p, destination) - tolerance))
                                 end
                             end
                         end
@@ -374,11 +439,11 @@ local function drawRig(a)
         placePart(leg, 4, foot, levelAngle)
     end
     lastRigYaw = yaw
-    updateProps()
 end
 
 local function resetStance(p, angle, settle)
     cancelSearch, route, step, nextPlan = true, nil, nil, 0
+    jump, routeJump, moveSpeed = nil, nil, 0
     pos, yaw = p, angle.y
     if settle then
         -- Freeze before reading terrain: an unfrozen dropped chip must not fall.
@@ -399,6 +464,40 @@ local function resetStance(p, angle, settle)
     end
     dirty = true
     drawRig(a)
+end
+
+local function updateJump(dt, now)
+    local previousT = jump.t
+    local nextT = math.clamp(previousT + (jump.returning and -1 or 1) * dt / C.jumpTime, 0, 1)
+    if nextT == 1 and not jump.returning then
+        local landing = support(jump.to, false)
+        if not landing or math.abs(landing.z - jump.to.z) > 4 then
+            jump.returning = true
+            return
+        end
+    end
+    local candidate = arcPoint(jump.from, jump.to, nextT)
+    if not clear(pos, candidate, false) then
+        -- Reverse the already traversed arc, never teleport through a new obstacle.
+        jump.returning = true
+        return
+    end
+    pos, jump.t = candidate, nextT
+    local a = Angle(0, yaw, 0)
+    for _, leg in ipairs(legs) do
+        leg.foot = world(leg.home, pos, a) + up * (18 * math.sin(nextT * math.pi))
+    end
+    body:setPos(pos)
+    body:setAngles(a)
+    drawRig(a)
+    if nextT == 1 or (jump.returning and nextT == 0) then
+        for _, leg in ipairs(legs) do
+            local home = world(leg.home, pos, a)
+            leg.foot = ground(home) or home
+        end
+        jump, routeJump, route, step, dirty = nil, nil, nil, nil, true
+        nextJump, nextPlan = now + 1.0, now
+    end
 end
 
 local nextPart = 0
@@ -466,17 +565,31 @@ timer.create("walk", C.tick, 0, function()
     local distance = flatDistance(pos, goal)
     local awake = not hold and pilot:isAlive()
     if not awake then cancelSearch, route = true, nil end
+    if distance > C.runStart then running = true elseif distance < C.runStop then running = false end
+    if jump then updateJump(dt, now); return end
     if awake then
         if route and planGoal and flatDistance(goal, planGoal) > C.cell * 4 and now >= nextPlan then
             cancelSearch, route = true, nil
         end
+        -- Refill a short direct route before reaching its end. Failed prefetch keeps
+        -- the existing safe segment; A* starts once that segment is exhausted.
+        if route and route.direct and route[routeIndex] and not navTask and now >= nextPlan
+            and flatDistance(pos, route[routeIndex]) < 48 and distance > C.followDistance + 48 then
+            startPlan(goal, true)
+            nextPlan = now + 0.15
+        end
         if not route and not navTask and distance > C.followDistance + 15 and now >= nextPlan then
             startPlan(goal)
-            nextPlan = now + C.repathDelay
+            nextPlan = now + 0.15
         end
     end
     local changed = dirty
     dirty = false
+    if awake and navTask and not route and distance > C.followDistance then
+        local angle = (goal - pos):getAngle().y
+        local newYaw = math.approachAngle(yaw, angle, C.turnSpeed * dt)
+        if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
+    end
     if route and route[routeIndex] then
         local target = route[routeIndex]
         local delta = target - pos
@@ -485,12 +598,23 @@ timer.create("walk", C.tick, 0, function()
         local newYaw = math.approachAngle(yaw, desiredYaw, C.turnSpeed * dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
         -- Rotate independently: a missing foothold must not prevent turning away.
+        if routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
+            local landing = support(routeJump.to, false)
+            if landing and math.abs(landing.z - routeJump.to.z) < 4 then
+                jump = {from = pos, to = routeJump.to, t = 0}
+                step, moveSpeed = nil, 0
+                updateJump(dt, now)
+            else route, routeJump, nextPlan = nil, nil, now + 0.2 end
+            return
+        end
         if planar < 4 then
             routeIndex = routeIndex + 1
             if not route[routeIndex] then route = nil end
         elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 40 then
-            local speed = distance > 300 and C.sprint or C.speed
-            local fraction = math.min(1, speed * dt / planar)
+            local speed = running and C.sprint or C.speed
+            moveSpeed = math.min(speed, moveSpeed + C.acceleration * dt)
+            local turnScale = math.max(0.3, 1 - math.abs(math.angleDifference(desiredYaw, yaw)) / 70)
+            local fraction = math.min(1, moveSpeed * turnScale * dt / planar)
             local candidate = pos + delta * fraction
             local safe = true
             if now >= nextSupport then
@@ -507,12 +631,13 @@ timer.create("walk", C.tick, 0, function()
         end
         if distance < C.followDistance then route = nil end
     end
+    if not route then moveSpeed = 0 end
     if not changed and not step then return end -- idle: no IK/entity writes/traces
     local a = Angle(0, yaw, 0)
     if not step then
         local needed = false
         for _, leg in ipairs(legs) do
-            if (leg.foot - world(leg.home, pos, a)):getLengthSqr() > C.stepDistance * C.stepDistance then needed = true end
+            if (leg.foot - world(leg.home, pos, a)):getLengthSqr() > (running and 16 or C.stepDistance) ^ 2 then needed = true end
         end
         if needed then
             local entries = {}
@@ -522,12 +647,12 @@ timer.create("walk", C.tick, 0, function()
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
-            if #entries == 2 then step = {start = now, entries = entries}
+            if #entries == 2 then step = {start = now, entries = entries, duration = running and 0.14 or C.stepTime}
             else group = 3 - group end
         end
     end
     if step then
-        local t = math.clamp((now - step.start) / C.stepTime, 0, 1)
+        local t = math.clamp((now - step.start) / step.duration, 0, 1)
         local smooth, lift = t * t * (3 - 2 * t), up * (math.sin(t * math.pi) * C.stepLift)
         for _, e in ipairs(step.entries) do e.leg.foot = e.from + (e.to - e.from) * smooth + lift end
         if t == 1 then step, group, dirty = nil, 3 - group, true end
