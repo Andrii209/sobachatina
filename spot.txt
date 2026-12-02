@@ -3,34 +3,38 @@
 --@server
 --@model models/spacecode/sfchip.mdl
 
--- Wire: Hold=1 стоять; HideRig=1 скрыть каркас.
--- ENTITY: Body, FL/FR/RL/RR + Upper/Lower/Knee/Foot.
--- Пример: FLUpper — верх передней левой ноги. Проп СРАЗУ ставится
--- центром в центр сегмента, ось X вдоль него. Старое смещение не сохраняется.
--- Подключайте свои prop_physics через Entity Marker; без weld к миру.
--- Отключение входа/удаление чипа освобождает проп, не удаляет его.
--- A*: 8 направлений + проверяемое сглаживание; дальние цели — по участкам.
--- Пропы parent к сегменту с LocalPos/Angles=0; физган пропа заблокирован.
--- При отключении parent и блокировка снимаются; каркас остаётся в мировых координатах.
--- Физган: переносите чип, после отпускания стойка строится на новом месте.
--- Прыгает по проверенной дуге через небольшие препятствия/разрывы.
--- Низкий прыжок: подготовка, плавный отрыв, мягкая посадка; предпочитает малую дугу.
--- Движение кинематическое, с интерполяцией VPhysics; это не силовой баланс.
--- Корпус остаётся ровным при ходьбе; Body оставлен под будущий модуль, оружия пока нет.
--- Без navmesh; произвольные лабиринты не гарантируются.
--- Рядом с хозяином: прогулки в nearRadius, паузы и осмотр; Hold=1 отключает всё.
--- Память недавних проходов ограничена memoryLimit и протухает через memoryTTL.
--- Стороны сравниваются один раз при контакте; дальше выполняется выбранный обход.
--- Прогнозный локальный обход с удержанием стороны; A* — резерв для тупиков.
--- Владелец задаёт область: мелкие перемещения не отменяют уже начатый обход.
--- rigScale/widthScale уменьшают каркас; модель чипа и пользовательские пропы не масштабируются.
--- Остановка: шаги завершаются, затем стопы плавно доводятся до опорной стойки.
--- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
+-- Wire: Gun ENTITY — оружие; Fire NORMAL -> вход спуска пушки.
+-- Достаточно соединить Fire с пушкой: единственная подключённая пушка определяется автоматически.
+-- TurretProp/PitchProp ENTITY — декор башни; выходы TurretYaw/TurretPitch/GunMount ENTITY — кости.
+-- Setup=1: робот паркуется, огонь выключен. Физганом двигайте TurretProp и Gun отдельно.
+-- Setup=0: после отпускания физгана крепления восстанавливаются. Safe=1 запрещает огонь.
+-- TurretOffset/GunOffset VECTOR, TurretAngles/GunAngles ANGLE — независимая настройка через Wire.
+-- Hold=1 паркует робота, HideRig=1 скрывает каркас. Кости ног: FL/FR/RL/RR + Upper/Lower/Knee/Foot.
+
+-- ==================== НАСТРОЙКИ ====================
+local Settings = {
+    -- Размеры каркаса (модель чипа и ваши пропы не масштабируются)
+    Chassis = {scale = 0.70, width = 0.60},
+    -- Скорость и поведение рядом с владельцем
+    Movement = {walk = 110, run = 200},
+    Companion = {near = 200, resume = 320, walkRadius = 190},
+    -- Общий шарнир башни: X вперёд, Y влево, Z вверх, относительно чипа
+    Turret = {position = Vector(0, 0, 10), angles = Angle(0, 0, 0),
+        pitchPivot = Vector(3, 0, 5), yawSpeed = 120, pitchSpeed = 90,
+        elevationMin = -20, elevationMax = 70},
+    -- Оружие: модель должна стрелять вдоль своей оси X.
+    Weapon = {position = Vector(12, 0, 0), angles = Angle(0, 0, 0),
+        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2,
+        trigger = "Fire", autoWire = true, enabled = true}
+}
+
+-- ==================== ДВИЖОК (не настройки) ====================
+local STEP_HEIGHT, SEARCH_BUDGET = 18, 0.0003
 local C = {
-    rigScale = 0.70, widthScale = 0.60,
+    rigScale = Settings.Chassis.scale, widthScale = Settings.Chassis.width,
     upper = 43, lower = 43, height = 66, hipZ = -15,
     hipX = 27, hipY = 26, stanceY = 34,
-    speed = 110, sprint = 200, turnSpeed = 240, turnAcceleration = 900,
+    speed = Settings.Movement.walk, sprint = Settings.Movement.run, turnSpeed = 240, turnAcceleration = 900,
     runStart = 360, runStop = 220, acceleration = 600,
     directStep = 192, jumpRange = 256, jumpHeight = 72, jumpLow = 32,
     jumpSpeed = 340, jumpPrepare = 0.1, jumpSettle = 0.14, jumpCrouch = 3,
@@ -40,11 +44,11 @@ local C = {
     senseInterval = 0.12, lookTime = 0.65, avoidLock = 1.4, stuckTime = 3.5,
     goalSlack = 128, goalRetarget = 800,
     memoryTTL = 15, memoryLimit = 160, exitLook = 640,
-    nearRadius = 200, followResume = 320, roamRadius = 190, roamStep = 70,
+    nearRadius = Settings.Companion.near, followResume = Settings.Companion.resume, roamRadius = Settings.Companion.walkRadius, roamStep = 70,
     roamSpeed = 32, supportInterval = 0.15,
-    cell = 64, halfWidth = 44, maxGroundChange = 18,
+    cell = 64, halfWidth = 44,
     searchNodes = 650, gridRadius = 22,
-    tick = 0.05, navTick = 0.02, navBudget = 0.0003,
+    tick = 0.05, navTick = 0.02,
     navSlices = 12
 }
 -- Scale the procedural chassis, not the processor model or user-owned props.
@@ -68,6 +72,10 @@ local pos, yaw = body:getPos(), body:getAngles().y
 local legs, anchors, bindings, requested = {}, {Body = body}, {}, {}
 local frames = {Body = {p = pos, a = Angle(0, yaw, 0)}}
 local slotLeg, refreshRig = {}, nil
+local turret = {nodes = {}, ready = false, setup = false, wantSetup = false, safe = false,
+    yaw = 0, pitch = 0, nextScan = 0, fire = 0, rootPos = Settings.Turret.position,
+    rootAng = Settings.Turret.angles, gunPos = Settings.Weapon.position, gunAng = Settings.Weapon.angles}
+local stopFire, setSetup, connectGun
 local held, recover = false, false
 local filter, filterDirty = {body, pilot}, true
 local ready, hold, hidden, dirty = false, false, false, true
@@ -105,7 +113,15 @@ for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1
         portTypes[#portTypes + 1] = "ENTITY"
     end
 end
+for _, port in ipairs({{"TurretProp", "ENTITY"}, {"PitchProp", "ENTITY"}, {"Gun", "ENTITY"},
+    {"Setup", "NORMAL"}, {"Safe", "NORMAL"}, {"TurretOffset", "VECTOR"}, {"GunOffset", "VECTOR"},
+    {"TurretAngles", "ANGLE"}, {"GunAngles", "ANGLE"}}) do
+    portNames[#portNames + 1], portTypes[#portTypes + 1] = port[1], port[2]
+end
 wire.adjustInputs(portNames, portTypes)
+wire.adjustOutputs({"Fire", "Aimed", "Target", "TurretYaw", "TurretPitch", "GunMount"},
+    {"NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY"})
+wire.ports.Fire, wire.ports.Aimed = 0, 0
 
 local function cellKey(p)
     return math.floor(p.x / 80) .. ":" .. math.floor(p.y / 80)
@@ -143,12 +159,20 @@ local function rebuildFilter()
     for _, binding in pairs(bindings) do
         if binding.ent:isValid() then filter[#filter + 1] = binding.ent end
     end
+    for _, node in ipairs(turret.nodes) do filter[#filter + 1] = node end
     filterDirty = false
 end
 
 local function detach(name)
     local b = bindings[name]
     if not b then return end
+    if name == "Gun" and stopFire then
+        stopFire()
+        pcall(function()
+            local source, output = wire.getInputSource(b.ent, Settings.Weapon.trigger)
+            if source == body and output == "Fire" then wire.delete(b.ent, Settings.Weapon.trigger) end
+        end)
+    end
     if b.ent:isValid() then
         pcall(function()
             local p, a = b.ent:getPos(), b.ent:getAngles()
@@ -171,7 +195,7 @@ local function attach(name, ent)
     if bindings[name] and bindings[name].ent == ent then return end
     detach(name)
     if not ent or not ent:isValid() then return end
-    if ent == body or ent:getClass() ~= "prop_physics" or ent:getOwner() ~= pilot then
+    if ent == body or ent:isPlayer() or (name ~= "Gun" and ent:getClass() ~= "prop_physics") or ent:getOwner() ~= pilot then
         print(name .. ": нужен ваш prop_physics")
         return
     end
@@ -191,6 +215,9 @@ local function attach(name, ent)
         end
         -- Snap BEFORE parenting so Starfall's stored parent transform is zero too.
         local frame = frames[name]
+        if name == "Gun" or name == "TurretProp" or name == "PitchProp" then
+            frame = {p = anchor:getPos(), a = anchor:getAngles()}
+        end
         anchor:setPos(frame.p)
         anchor:setAngles(frame.a)
         ent:setPos(frame.p)
@@ -206,6 +233,7 @@ local function attach(name, ent)
         bindings[name] = {ent = ent, frozen = frozen, collision = collision}
         if slotLeg[name] then slotLeg[name].boundCount = slotLeg[name].boundCount + 1 end
         filterDirty = true
+        if name == "Gun" and connectGun then connectGun(ent) end
         cancelSearch, route, nextPlan = true, nil, 0
     else
         pcall(function()
@@ -222,7 +250,7 @@ end
 timer.create("attachments", 0.5, 0, function()
     for name, binding in pairs(bindings) do
         local ent = binding.ent
-        if ent:isValid() then
+        if ent:isValid() and not (turret.setup and (name == "Gun" or name == "TurretProp")) then
             local anchor = anchors[name]
             if anchor:isValid() then
                 if ent:getParent() ~= anchor then
@@ -234,13 +262,14 @@ timer.create("attachments", 0.5, 0, function()
                 end
                 if not ent:isFrozen() then ent:setFrozen(true) end
             else detach(name) end
-        else detach(name) end
+        elseif not ent:isValid() then detach(name) end
     end
 end)
 
 local function setHidden(value)
     if hidden == value then return end
     hidden, dirty = value, true
+    for i, node in ipairs(turret.nodes) do node:setColor(Color(235, 175, 30, (hidden or i == 3) and 0 or 255)) end
     for _, leg in ipairs(legs) do
         for i, part in ipairs(leg.parts) do
             part:setColor(i == 1 and Color(235, 175, 30, hidden and 0 or 255)
@@ -253,17 +282,35 @@ hook.add("input", "ports", function(name, value)
     if name == "Hold" then
         hold = value ~= 0
         if hold then cancelSearch, route = true, nil; resetSteering() end
+    elseif name == "Setup" then
+        turret.wantSetup = value ~= 0
+        if turret.wantSetup and stopFire then stopFire() end
+    elseif name == "Safe" then
+        turret.safe = value ~= 0
+        if turret.safe and stopFire then stopFire() end
+    elseif name == "TurretOffset" then turret.rootPos = Settings.Turret.position + value
+    elseif name == "GunOffset" then turret.gunPos = Settings.Weapon.position + value
+    elseif name == "TurretAngles" then turret.rootAng = Settings.Turret.angles + value
+    elseif name == "GunAngles" then turret.gunAng = Settings.Weapon.angles + value
     elseif name == "HideRig" then
         if ready then setHidden(value ~= 0) end
     else
         requested[name] = value
-        if ready then attach(name, value) end
+        if ready and not (turret.setup and (name == "Gun" or name == "TurretProp")) then attach(name, value) end
     end
 end)
 hook.add("onphysgunpickup", "pickup", function(_, ent)
     if ent == body then held, cancelSearch, route, step = true, true, nil, nil; resetSteering() end
 end)
 hook.add("physgundrop", "drop", function(_, ent)
+    if turret.setup then
+        for _, name in ipairs({"Gun", "TurretProp"}) do
+            if bindings[name] and bindings[name].ent == ent then
+                ent:setFrozen(true)
+                if name == "Gun" then turret.captureGun = true end
+            end
+        end
+    end
     if ent == body then
         held, recover = false, true
         body:setFrozen(true)
@@ -272,10 +319,12 @@ hook.add("physgundrop", "drop", function(_, ent)
 end)
 hook.add("onphysgunfreeze", "freeze", function(_, _, ent)
     if ent == body then held, recover = false, true end
+    if turret.setup and bindings.Gun and bindings.Gun.ent == ent then turret.captureGun = true end
 end)
 
 hook.add("removed", "release", function()
     -- Detach BEFORE Starfall deletes its holograms, preserving user props.
+    if stopFire then pcall(stopFire) end
     for name in pairs(bindings) do detach(name) end
 end)
 
@@ -323,7 +372,7 @@ local function support(p, sliced)
         minZ, maxZ = math.min(minZ, g.z), math.max(maxZ, g.z)
         total = total + g.z
     end
-    if maxZ - minZ > C.maxGroundChange then return end
+    if maxZ - minZ > STEP_HEIGHT then return end
     return Vector(p.x, p.y, total / #samples + C.height)
 end
 
@@ -380,7 +429,7 @@ local function jumpLanding(origin, goal)
     for length = 128, math.min(C.jumpRange, distance - C.followDistance + 32), 64 do
         if cancelSearch then return end
         local landing = support(origin + direction * length, true)
-        if landing and math.abs(landing.z - origin.z) <= C.maxGroundChange then
+        if landing and math.abs(landing.z - origin.z) <= STEP_HEIGHT then
             for _, height in ipairs({C.jumpLow, C.jumpHeight}) do
                 local last, valid = origin - up * C.jumpCrouch, true
                 if not clear(origin, last, true) then break end
@@ -692,7 +741,7 @@ local function startPlan(goal, prefetch, roaming)
                             node = p and {x = x, y = y, p = p, g = math.huge} or false
                             nodes[key] = node
                         end
-                        if node and not node.closed and math.abs(node.p.z - n.p.z) <= C.maxGroundChange then
+                        if node and not node.closed and math.abs(node.p.z - n.p.z) <= STEP_HEIGHT then
                             local diagonal = d[1] ~= 0 and d[2] ~= 0
                             local cost = n.g + C.cell * (diagonal and 1.41421356237 or 1) + math.abs(node.p.z - n.p.z) * 2
                                 + math.max(0, memoryValue("C" .. cellKey(node.p), timer.curtime()) - 2) * 16
@@ -733,7 +782,7 @@ end
 
 timer.create("planner", C.navTick, 0, function()
     if not navTask and not steerTask then return end
-    local budget = math.min(C.navBudget, cpuMax() * 0.15)
+    local budget = math.min(SEARCH_BUDGET, cpuMax() * 0.15)
     local stop = cpuUsed() + budget
     -- Each resume does at most one trace (or a small heap/graph operation).
     for _ = 1, C.navSlices do
@@ -904,6 +953,209 @@ local function updateJump(dt, now)
     end
 end
 
+
+-- ==================== БАШНЯ / WIRE ====================
+local outputCache, aimFilter, aimFilterAt = {}, {}, 0
+local noEntity, turretPose = entity(-1), {}
+local function output(name, value)
+    if outputCache[name] ~= value then wire.ports[name], outputCache[name] = value, value end
+end
+stopFire = function() output("Fire", 0); output("Aimed", 0); turret.fire = 0 end
+connectGun = function(ent)
+    stopFire()
+    local ok, err = pcall(function()
+        local names = wire.getInputs(ent)
+        local supported = false
+        for _, name in ipairs(names) do if name == Settings.Weapon.trigger then supported = true end end
+        if not supported then error("У оружия нет входа " .. Settings.Weapon.trigger) end
+        if Settings.Weapon.autoWire and not wire.isConnected(ent, Settings.Weapon.trigger) then
+            wire.create(ent, body, Settings.Weapon.trigger, "Fire")
+        end
+    end)
+    if not ok then print(tostring(err) .. "; соедините Fire вручную") end
+    turret.nextScan = 0
+end
+local function aimIgnored(now)
+    if now < aimFilterAt and not filterDirty then return aimFilter end
+    aimFilter, aimFilterAt = {body}, now + 0.25
+    for _, leg in ipairs(legs) do for _, node in ipairs(leg.parts) do aimFilter[#aimFilter + 1] = node end end
+    for _, node in ipairs(turret.nodes) do aimFilter[#aimFilter + 1] = node end
+    for _, binding in pairs(bindings) do if binding.ent:isValid() then aimFilter[#aimFilter + 1] = binding.ent end end
+    return aimFilter -- owner deliberately NOT ignored: do not shoot through owner
+end
+local function visible(target, from, point, now)
+    return trace.line(from, point, aimIgnored(now)).Entity == target
+end
+local function targetPoint(target) return target:getEyePos() - Vector(0, 0, 8) end
+local function usable(target)
+    return target and target:isValid() and target ~= pilot and target:isAlive()
+end
+local function refreshTurret()
+    local y, p, g = turret.nodes[1], turret.nodes[2], turret.nodes[3]
+    if turretPose.rootPos ~= turret.rootPos then y:setLocalPos(turret.rootPos); turretPose.rootPos = turret.rootPos end
+    if turretPose.rootAng ~= turret.rootAng or turretPose.yaw ~= turret.yaw then
+        local _, angle = localToWorld(zero, Angle(0, turret.yaw, 0), zero, turret.rootAng)
+        y:setLocalAngles(angle); turretPose.rootAng, turretPose.yaw = turret.rootAng, turret.yaw
+    end
+    if not turretPose.pivot then p:setLocalPos(Settings.Turret.pitchPivot); turretPose.pivot = true end
+    if turretPose.pitch ~= turret.pitch then p:setLocalAngles(Angle(turret.pitch, 0, 0)); turretPose.pitch = turret.pitch end
+    if turretPose.gunPos ~= turret.gunPos then g:setLocalPos(turret.gunPos); turretPose.gunPos = turret.gunPos end
+    if turretPose.gunAng ~= turret.gunAng then g:setLocalAngles(turret.gunAng); turretPose.gunAng = turret.gunAng end
+end
+setSetup = function(enabled)
+    stopFire()
+    if enabled then turret.yaw, turret.pitch = 0, 0; refreshTurret() end
+    for _, name in ipairs({"TurretProp", "Gun"}) do
+        local b = bindings[name]
+        if b and b.ent:isValid() then
+            if enabled then
+                local p, a = b.ent:getPos(), b.ent:getAngles()
+                b.ent:setParent(nil); b.ent:setPos(p); b.ent:setAngles(a)
+                b.ent:setFrozen(true); b.ent:disablePhysgun(false)
+            else
+                b.ent:setFrozen(true); b.ent:setParent(anchors[name])
+                b.ent:setLocalPos(zero); b.ent:setLocalAngles(zeroAngle); b.ent:disablePhysgun(true)
+            end
+        end
+    end
+    turret.setup = enabled
+    turret.target, turret.scan, turret.nextScan = nil, nil, 0
+    output("Target", noEntity)
+    if not enabled then
+        for _, name in ipairs({"TurretProp", "Gun"}) do
+            if requested[name] then attach(name, requested[name]) end
+        end
+    end
+end
+local function editTurret()
+    local root, gun = bindings.TurretProp, bindings.Gun
+    if root and root.ent:isValid() then
+        turret.rootPos, turret.rootAng = worldToLocal(root.ent:getPos(), root.ent:getAngles(), body:getPos(), body:getAngles())
+    end
+    refreshTurret()
+    if gun and gun.ent:isValid() then
+        if gun.ent:isPlayerHolding() or turret.captureGun then
+            turret.gunPos, turret.gunAng = worldToLocal(gun.ent:getPos(), gun.ent:getAngles(),
+                turret.nodes[2]:getPos(), turret.nodes[2]:getAngles())
+            turret.captureGun = false
+        else
+            gun.ent:setPos(turret.nodes[3]:getPos()); gun.ent:setAngles(turret.nodes[3]:getAngles())
+        end
+    end
+    refreshTurret()
+end
+-- Fire connection alone can select and mount a weapon. Multiple destinations
+-- are intentionally disarmed: one controller owns one active gun.
+timer.create("gunLink", 0.25, 0, function()
+    if not turret.ready then return end
+    local ok, destinations = pcall(wire.getOutputTargets, body, "Fire")
+    turret.linkValid = false
+    if not ok then stopFire(); return end
+    local explicit = requested.Gun
+    if not explicit or not explicit:isValid() then explicit = nil end
+    local selected = explicit
+    if not selected and #destinations == 1 and destinations[1].Name == Settings.Weapon.trigger then
+        selected = destinations[1].Entity
+    end
+    if not turret.setup then
+        if selected and selected:isValid() then attach("Gun", selected)
+        elseif bindings.Gun then detach("Gun") end
+    end
+    local bound = bindings.Gun
+    turret.linkValid = bound and #destinations == 1 and destinations[1].Entity == bound.ent
+        and destinations[1].Name == Settings.Weapon.trigger or false
+    if not turret.linkValid then stopFire() end
+end)
+local turretBuild = 0
+timer.create("turretBuild", 0.1, 0, function()
+    if not ready or not hologram.canSpawn() then return end
+    local node = hologram.create(body:getPos(), body:getAngles(), cube)
+    turretBuild = turretBuild + 1; turret.nodes[turretBuild] = node
+    node:setSize(turretBuild == 1 and Vector(12, 12, 3) or turretBuild == 2 and Vector(14, 3, 3) or Vector(2, 2, 2))
+    node:setColor(Color(235, 175, 30, (hidden or turretBuild == 3) and 0 or 255))
+    node:setParent(turretBuild == 1 and body or turret.nodes[turretBuild - 1])
+    node:setLocalPos(zero); node:setLocalAngles(zeroAngle)
+    filterDirty = true
+    if turretBuild ~= 3 then return end
+    timer.remove("turretBuild")
+    for name, index in pairs({TurretProp = 1, PitchProp = 2, Gun = 3}) do
+        anchors[name], frames[name] = turret.nodes[index], {p = zero, a = zeroAngle}
+    end
+    turret.wantSetup = type(wire.ports.Setup) == "number" and wire.ports.Setup ~= 0
+    turret.safe = type(wire.ports.Safe) == "number" and wire.ports.Safe ~= 0
+    for _, port in ipairs({{"TurretOffset", "rootPos", Settings.Turret.position},
+        {"GunOffset", "gunPos", Settings.Weapon.position}, {"TurretAngles", "rootAng", Settings.Turret.angles},
+        {"GunAngles", "gunAng", Settings.Weapon.angles}}) do
+        if wire.isConnected(body, port[1]) then turret[port[2]] = port[3] + wire.ports[port[1]] end
+    end
+    turret.ready = true; refreshTurret()
+    output("Target", noEntity)
+    output("TurretYaw", turret.nodes[1]); output("TurretPitch", turret.nodes[2]); output("GunMount", turret.nodes[3])
+    for _, name in ipairs({"TurretProp", "PitchProp", "Gun"}) do attach(name, requested[name] or wire.ports[name]) end
+end)
+timer.create("turret", 0.05, 0, function()
+    if not turret.ready then return end
+    local now = timer.curtime()
+    if turret.wantSetup ~= turret.setup then
+        local canChange = true
+        for _, name in ipairs({"Gun", "TurretProp"}) do
+            local b = bindings[name]
+            if b and b.ent:isValid() and b.ent:isPlayerHolding() then canChange = false end
+        end
+        if canChange then setSetup(turret.wantSetup) end
+    end
+    if turret.setup then stopFire(); editTurret(); return end
+    refreshTurret()
+    local weapon = bindings.Gun
+    local gun = weapon and weapon.ent
+    local safe = not Settings.Weapon.enabled or turret.safe or turret.wantSetup or held or recover or jump
+        or not pilot:isValid() or not pilot:isAlive() or not gun or not gun:isValid() or not turret.linkValid
+    if safe then turret.target, turret.scan = nil, nil; stopFire(); output("Target", noEntity); return end
+    local muzzle = gun:localToWorld(Settings.Weapon.muzzle)
+    if now >= turret.nextScan and not turret.scan then
+        turret.nextScan = now + 0.25
+        turret.scan, turret.scanIndex = {}, 1
+        for _, player in ipairs(find.allPlayers()) do
+            if usable(player) then
+                local d = (player:getPos() - muzzle):getLengthSqr()
+                if d <= Settings.Weapon.range ^ 2 then turret.scan[#turret.scan + 1] = {ent = player, d = d} end
+            end
+        end
+        table.sort(turret.scan, function(a, b) return a.d < b.d end)
+    end
+    if turret.scan then
+        for _ = 1, 2 do -- bounded LOS probes per update, not all players in one spike
+            local candidate = turret.scan[turret.scanIndex]
+            if not candidate then turret.target, turret.scan = nil, nil; stopFire(); break end
+            turret.scanIndex = turret.scanIndex + 1
+            if usable(candidate.ent) and visible(candidate.ent, muzzle, targetPoint(candidate.ent), now) then
+                if candidate.ent ~= turret.target then stopFire() end
+                turret.target, turret.scan = candidate.ent, nil
+                break
+            end
+        end
+    end
+    local target = turret.target
+    if not usable(target) or (target:getPos() - muzzle):getLengthSqr() > Settings.Weapon.range ^ 2 then
+        stopFire(); output("Target", noEntity); return
+    end
+    local point = targetPoint(target)
+    local _, rootAng = localToWorld(zero, turret.rootAng, zero, body:getAngles())
+    local desired = worldToLocal(point, zeroAngle, muzzle, rootAng):getAngle()
+    local actual = worldToLocal(muzzle + gun:getAngles():getForward(), zeroAngle, muzzle, rootAng):getAngle()
+    local yawGoal = turret.yaw + math.angleDifference(desired.y, actual.y)
+    local pitchGoal = math.clamp(turret.pitch + math.angleDifference(desired.p, actual.p),
+        -Settings.Turret.elevationMax, -Settings.Turret.elevationMin)
+    turret.yaw = math.approachAngle(turret.yaw, yawGoal, Settings.Turret.yawSpeed * 0.05)
+    turret.pitch = math.approach(turret.pitch, pitchGoal, Settings.Turret.pitchSpeed * 0.05)
+    refreshTurret()
+    muzzle = gun:localToWorld(Settings.Weapon.muzzle)
+    local direction = (point - muzzle):getNormalized()
+    local aimed = gun:getAngles():getForward():dot(direction) >= math.cos(math.rad(Settings.Weapon.tolerance))
+        and visible(target, muzzle, point, now)
+    output("Target", target); output("Aimed", aimed and 1 or 0); output("Fire", aimed and 1 or 0)
+end)
+
 local nextPart = 0
 timer.create("build", 0.1, 0, function()
     if not hologram.canSpawn() then return end
@@ -985,7 +1237,7 @@ timer.create("walk", C.tick, 0, function()
     end
     local goal = pilot:getPos()
     local distance = flatDistance(pos, goal)
-    local awake = not hold and pilot:isAlive()
+    local awake = not hold and not turret.setup and not turret.wantSetup and pilot:isAlive()
     if not awake then
         cancelSearch, route = true, nil
         if avoidance.active or steerTask then resetSteering() end
