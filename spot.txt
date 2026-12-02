@@ -9,6 +9,7 @@
 -- Setup=1: робот паркуется, огонь выключен. Физганом двигайте TurretProp и Gun отдельно.
 -- Setup=0: после отпускания физгана крепления восстанавливаются. Safe=1 запрещает огонь.
 -- TurretOffset/GunOffset VECTOR, TurretAngles/GunAngles ANGLE — независимая настройка через Wire.
+-- NPC: только живые и враждебные владельцу; игроки из Whitelist не выбираются целью.
 -- Hold=1 паркует робота, HideRig=1 скрывает каркас. Кости ног: FL/FR/RL/RR + Upper/Lower/Knee/Foot.
 
 -- ==================== НАСТРОЙКИ ====================
@@ -22,6 +23,9 @@ local Settings = {
     Turret = {position = Vector(0, 0, 10), angles = Angle(0, 0, 0),
         pitchPivot = Vector(3, 0, 5), yawSpeed = 120, pitchSpeed = 90,
         elevationMin = -20, elevationMax = 70},
+    -- Белый список: точные ники (без учёта регистра), SteamID или SteamID64 строками.
+    -- Пример: names = {"Friend"}, steamIDs = {"STEAM_0:1:123456", "76561198000000000"}
+    Whitelist = {names = {}, steamIDs = {}},
     -- Оружие: модель должна стрелять вдоль своей оси X.
     Weapon = {position = Vector(12, 0, 0), angles = Angle(0, 0, 0),
         muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2,
@@ -986,9 +990,20 @@ end
 local function visible(target, from, point, now)
     return trace.line(from, point, aimIgnored(now)).Entity == target
 end
-local function targetPoint(target) return target:getEyePos() - Vector(0, 0, 8) end
+local friendlyNames, friendlyIDs = {}, {}
+for _, name in ipairs(Settings.Whitelist.names) do friendlyNames[string.lower(name)] = true end
+for _, id in ipairs(Settings.Whitelist.steamIDs) do friendlyIDs[id] = true end
+local function targetPoint(target)
+    if target:isNPC() then return target:obbCenterW() end
+    return target:getEyePos() - Vector(0, 0, 8)
+end
 local function usable(target)
-    return target and target:isValid() and target ~= pilot and target:isAlive()
+    if not target or not target:isValid() or target == pilot then return false end
+    if target:isPlayer() then
+        return target:isAlive() and not friendlyNames[string.lower(target:getName())]
+            and not friendlyIDs[target:getSteamID()] and not friendlyIDs[target:getSteamID64()]
+    end
+    return target:isNPC() and target:getHealth() > 0 and target:getRelationship(pilot) == "hate"
 end
 local function refreshTurret()
     local y, p, g = turret.nodes[1], turret.nodes[2], turret.nodes[3]
@@ -1115,10 +1130,10 @@ timer.create("turret", 0.05, 0, function()
     if now >= turret.nextScan and not turret.scan then
         turret.nextScan = now + 0.25
         turret.scan, turret.scanIndex = {}, 1
-        for _, player in ipairs(find.allPlayers()) do
-            if usable(player) then
-                local d = (player:getPos() - muzzle):getLengthSqr()
-                if d <= Settings.Weapon.range ^ 2 then turret.scan[#turret.scan + 1] = {ent = player, d = d} end
+        for _, candidate in ipairs(find.inSphere(muzzle, Settings.Weapon.range, usable)) do
+            local d = (candidate:getPos() - muzzle):getLengthSqr()
+            if d <= Settings.Weapon.range ^ 2 then
+                turret.scan[#turret.scan + 1] = {ent = candidate, d = d}
             end
         end
         table.sort(turret.scan, function(a, b) return a.d < b.d end)
