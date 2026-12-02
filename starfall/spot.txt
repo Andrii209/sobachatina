@@ -1,0 +1,202 @@
+--@name Sobachatina - procedural quadruped
+--@author Andrii209
+--@server
+--@model models/hunter/blocks/cube1x1x1.mdl
+
+-- The processor IS the body. No hidden controller or separate physics body.
+-- Kinematic prototype: feet are visual, not load-bearing physics constraints.
+local C = {
+    upper = 43, lower = 43, height = 66,
+    hipX = 27, hipY = 26, stanceY = 34,
+    speed = 65, sprint = 100, turnSpeed = 65,
+    stepDistance = 23, stepTime = 0.26, stepLift = 16,
+    traceUp = 40, traceDown = 110, maxGroundChange = 20,
+    controlRadius = 350, tick = 1 / 30
+}
+local body, pilot = chip(), owner()
+local cube = "models/hunter/blocks/cube025x025x025.mdl"
+local yellow, dark = Color(235, 175, 30), Color(35, 40, 45)
+local up = Vector(0, 0, 1)
+local legs, filter = {}, {body, pilot}
+local pos, yaw = body:getPos(), body:getAngles().y
+local ready, active, lastUse = false, false, false
+local lastTime = timer.curtime()
+local group = 1
+local step = nil
+
+-- Reach-clamped analytic IK. Project the bend pole onto the target plane.
+local function solveIK(hip, foot, pole)
+    local delta = foot - hip
+    local raw = delta:getLength()
+    local direction = raw > 0.0001 and delta / raw or Vector(0, 0, -1)
+    local distance = math.clamp(raw, math.abs(C.upper - C.lower) + 0.01,
+        C.upper + C.lower - 0.01)
+    local bend = pole - direction * pole:dot(direction)
+    if bend:getLength() < 0.001 then
+        local fallback = math.abs(direction.z) < 0.9 and up or Vector(0, 1, 0)
+        bend = fallback - direction * fallback:dot(direction)
+    end
+    bend = bend:getNormalized()
+    local along = (C.upper ^ 2 - C.lower ^ 2 + distance ^ 2) / (2 * distance)
+    local height = math.sqrt(math.max(0, C.upper ^ 2 - along ^ 2))
+    return hip + direction * along + bend * height, hip + direction * distance
+end
+
+local function world(v, p, a)
+    return localToWorld(v, Angle(0, 0, 0), p, a)
+end
+
+local function ground(p)
+    local tr = trace.line(p + up * C.traceUp, p - up * C.traceDown, filter)
+    if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.65 then
+        return tr.HitPos + up * 2
+    end
+end
+
+for i, spec in ipairs({{1, 1, 1}, {-1, -1, 1}, {1, -1, 2}, {-1, 1, 2}}) do
+    legs[i] = {
+        hip = Vector(spec[1] * C.hipX, spec[2] * C.hipY, -15),
+        home = Vector(spec[1] * C.hipX, spec[2] * C.stanceY, -C.height),
+        group = spec[3], parts = {}
+    }
+end
+
+local function neutral(leg, p, a)
+    return world(leg.home, p, a)
+end
+
+local function beam(holo, a, b, thickness)
+    holo:setPos((a + b) * 0.5)
+    holo:setAngles((b - a):getAngle())
+    holo:setSize(Vector(math.max(0.01, (b - a):getLength()), thickness, thickness))
+end
+
+local function drawRig()
+    local a = Angle(0, yaw, 0)
+    -- Negative forward bends the primary joints toward the rear of the body.
+    local pole = -a:getForward()
+    for _, leg in ipairs(legs) do
+        local hip = world(leg.hip, pos, a)
+        local knee, foot = solveIK(hip, leg.foot, pole)
+        beam(leg.parts[1], hip, knee, 5)
+        beam(leg.parts[2], knee, foot, 3.5)
+        leg.parts[3]:setPos(knee)
+        leg.parts[3]:setAngles(a)
+        leg.parts[4]:setPos(foot)
+        leg.parts[4]:setAngles(a)
+    end
+end
+
+-- Queue creation to respect the server's hologram spawn burst/rate limits.
+-- Four parts per leg, 16 holograms total. No physical props or constraints.
+local nextPart = 0
+timer.create("build", 0.1, 0, function()
+    if not hologram.canSpawn() then return end
+    local li = math.floor(nextPart / 4) + 1
+    local part = nextPart % 4 + 1
+    local h = hologram.create(pos, Angle(0, yaw, 0), cube)
+    h:setColor(part == 1 and yellow or dark)
+    h:setSize(part == 3 and Vector(8, 8, 8) or Vector(7, 7, 4))
+    h:setParent(body)
+    legs[li].parts[part] = h
+    filter[#filter + 1] = h
+    nextPart = nextPart + 1
+    if nextPart ~= 16 then return end
+    timer.remove("build")
+    body:setFrozen(true)
+    body:setColor(yellow)
+    body:setAngles(Angle(0, yaw, 0))
+    -- Start above the floor rather than burying the legs under the spawn point.
+    local floor = ground(pos)
+    if floor then pos.z = floor.z + C.height end
+    body:setPos(pos)
+    for _, leg in ipairs(legs) do
+        local home = neutral(leg, pos, Angle(0, yaw, 0))
+        leg.foot = ground(home) or home
+    end
+    ready = true
+    lastTime = timer.curtime()
+    drawRig()
+end)
+
+hook.add("think", "walk", function()
+    if not ready then return end
+    local now = timer.curtime()
+    if now - lastTime < C.tick then return end
+    local dt = math.min(now - lastTime, 0.05)
+    lastTime = now
+    if not pilot:isValid() then return end
+    local nearby = (pilot:getPos() - pos):getLength() < C.controlRadius
+    local use = pilot:keyDown(IN_KEY.USE)
+    if nearby and use and not lastUse then active = not active end
+    lastUse = use
+    local moving = active and nearby and pilot:isAlive()
+    local forward, turn = 0, 0
+    if moving then
+        forward = (pilot:keyDown(IN_KEY.FORWARD) and 1 or 0)
+            - (pilot:keyDown(IN_KEY.BACK) and 1 or 0)
+        turn = (pilot:keyDown(IN_KEY.MOVELEFT) and 1 or 0)
+            - (pilot:keyDown(IN_KEY.MOVERIGHT) and 1 or 0)
+    end
+    local speed = pilot:keyDown(IN_KEY.SPEED) and C.sprint or C.speed
+    local newYaw = yaw + turn * C.turnSpeed * dt
+    local a = Angle(0, newYaw, 0)
+    local candidate = pos + a:getForward() * (forward * speed * dt)
+
+    -- Only advance if every nominal foothold has walkable, nearby support.
+    local targets, sum, supported = {}, 0, true
+    for i, leg in ipairs(legs) do
+        local target = ground(neutral(leg, candidate, a))
+        if not target or math.abs(target.z - (pos.z - C.height)) > C.maxGroundChange then
+            supported = false
+            break
+        end
+        targets[i], sum = target, sum + target.z
+    end
+    if supported then
+        candidate.z = math.approach(pos.z, sum / 4 + C.height, 35 * dt)
+        -- Conservative axis-aligned hull: blocks the chip core, not the visual legs.
+        local mins, maxs = body:obbMins(), body:obbMaxs()
+        local radius = math.max(math.abs(mins.x), math.abs(maxs.x), math.abs(mins.y), math.abs(maxs.y))
+        local hit = trace.hull(pos, candidate, Vector(-radius, -radius, mins.z),
+            Vector(radius, radius, maxs.z), filter)
+        if not hit.Hit and not hit.StartSolid then
+            pos, yaw = candidate, newYaw
+        else
+            supported = false
+        end
+    end
+    -- Recalculate targets using the ACCEPTED body transform, even when blocked.
+    a = Angle(0, yaw, 0)
+    if not step then
+        local needed = false
+        for _, leg in ipairs(legs) do
+            if (leg.foot - neutral(leg, pos, a)):getLength() > C.stepDistance then needed = true end
+        end
+        if needed then
+            local pending = {start = now, legs = {}}
+            for _, leg in ipairs(legs) do
+                if leg.group == group then
+                    local target = ground(neutral(leg, pos, a))
+                    if target then
+                        pending.legs[#pending.legs + 1] = {leg = leg, from = leg.foot, to = target}
+                    end
+                end
+            end
+            if #pending.legs == 2 then step = pending end
+        end
+    end
+    if step then
+        local t = math.clamp((now - step.start) / C.stepTime, 0, 1)
+        local smooth = t * t * (3 - 2 * t)
+        for _, entry in ipairs(step.legs) do
+            entry.leg.foot = entry.from + (entry.to - entry.from) * smooth
+                + up * (math.sin(t * math.pi) * C.stepLift)
+        end
+        if t == 1 then step = nil; group = 3 - group end
+    end
+    -- This moves the actual processor, not a stand-in body hologram.
+    body:setPos(pos)
+    body:setAngles(a)
+    drawRig()
+end)
