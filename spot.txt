@@ -9,16 +9,18 @@
 -- центром в центр сегмента, ось X вдоль него. Старое смещение не сохраняется.
 -- Подключайте свои prop_physics через Entity Marker; без weld к миру.
 -- Отключение входа/удаление чипа освобождает проп, не удаляет его.
--- Поиск A* по поверхности, без navmesh; ограничен searchNodes/gridRadius.
+-- A*: 8 направлений + проверяемое сглаживание; дальние цели — по участкам.
+-- Пропы и каркас БЕЗ parenting; HideRig не скрывает подключённые пропы.
+-- Физган: переносите чип, после отпускания стойка строится на новом месте.
 -- Не умеет прыгать, лазить и проходить произвольные многоэтажные лабиринты.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
     upper = 43, lower = 43, height = 66,
     hipX = 27, hipY = 26, stanceY = 34,
     speed = 65, sprint = 90, turnSpeed = 110,
-    stepDistance = 15, stepTime = 0.28, stepLift = 15,
-    kneeDirection = 1, -- +1 сгиб вперёд; -1 обратно
-    followDistance = 110, senseRange = 1800,
+    stepDistance = 23, stepTime = 0.26, stepLift = 16,
+    kneeDirection = -1, -- прежняя походка: сгиб назад, стопы закреплены в мире
+    followDistance = 110, horizon = 640,
     cell = 64, halfWidth = 44, maxGroundChange = 18,
     searchNodes = 650, gridRadius = 22,
     tick = 0.05, navTick = 0.02, navBudget = 0.0006,
@@ -29,23 +31,25 @@ local cube = "models/hunter/blocks/cube025x025x025.mdl"
 local up, zero, zeroAngle = Vector(0, 0, 1), Vector(0, 0, 0), Angle(0, 0, 0)
 local pos, yaw = body:getPos(), body:getAngles().y
 local legs, anchors, bindings, requested = {}, {Body = body}, {}, {}
+local frames = {Body = {p = pos, a = Angle(0, yaw, 0)}}
+local held, recover = false, false
 local filter, filterDirty = {body, pilot}, true
 local ready, hold, hidden, dirty = false, false, false, true
 local route, routeIndex, navTask, planGoal = nil, 1, nil, nil
 local cancelSearch = false
 local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
-local group, step, velocity = 1, nil, zero
+local group, step = 1, nil
 local h = C.halfWidth
 local hullMin, hullMax = Vector(-h, -h, -C.height + 5), Vector(h, h, 16)
 local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
-local directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}}
+local directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, 1}, {-1, -1}, {1, -1}}
 local portNames, portTypes = {"Hold", "HideRig", "Body"}, {"NORMAL", "NORMAL", "ENTITY"}
 local suffixes = {"Upper", "Lower", "Knee", "Foot"}
 for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1, 1, 2, "RL"}}) do
     local leg = {
         hip = Vector(spec[1] * C.hipX, spec[2] * C.hipY, -15),
         home = Vector(spec[1] * C.hipX, spec[2] * C.stanceY, -C.height),
-        group = spec[3], name = spec[4], parts = {}
+        group = spec[3], name = spec[4], parts = {}, frames = {}
     }
     legs[i] = leg
     for _, suffix in ipairs(suffixes) do
@@ -73,10 +77,10 @@ local function detach(name)
     if b.ent:isValid() then
         pcall(function()
             local p, a = b.ent:getPos(), b.ent:getAngles()
-            b.ent:setParent(nil)
             b.ent:setPos(p)
             b.ent:setAngles(a)
             b.ent:setFrozen(b.frozen)
+            if b.collision ~= nil then b.ent:setCollisionGroup(b.collision) end
         end)
     end
     bindings[name], filterDirty = nil, true
@@ -95,28 +99,42 @@ local function attach(name, ent)
     for _, b in pairs(bindings) do
         if b.ent == ent then print("Один проп нельзя подключить к двум сегментам"); return end
     end
-    local frozen
+    local frozen, collision
     local ok, err = pcall(function()
         local phys = ent:getPhysicsObject()
         if not phys:isValid() then error("No physics object") end
         if ent:getParent():isValid() then error("Unparent prop first") end
         frozen = not phys:isMoveable()
         ent:setFrozen(true)
-        ent:setParent(anchor)
-        -- Snap, NOT worldToLocal(oldPosition): follows automatically thereafter.
-        ent:setPos(anchor:getPos())
-        ent:setAngles(anchor:getAngles())
+        -- Never parent user props to a scaled/hidden hologram.
+        local frame = frames[name]
+        ent:setPos(frame.p)
+        ent:setAngles(frame.a)
+        local oldGroup = ent:getCollisionGroup()
+        if pcall(function() ent:setNocollideAll(true) end) then collision = oldGroup end
     end)
     if ok then
-        bindings[name] = {ent = ent, frozen = frozen}
+        bindings[name] = {ent = ent, frozen = frozen, collision = collision}
         filterDirty = true
         cancelSearch, route, nextPlan = true, nil, 0
     else
         pcall(function()
-            ent:setParent(nil)
             if frozen ~= nil then ent:setFrozen(frozen) end
+            if collision ~= nil then ent:setCollisionGroup(collision) end
         end)
         print(name .. ": " .. tostring(err))
+    end
+end
+
+local function updateProps()
+    for name, binding in pairs(bindings) do
+        if binding.ent:isValid() then
+            local frame = frames[name]
+            binding.ent:setPos(frame.p)
+            binding.ent:setAngles(frame.a)
+        else
+            bindings[name], filterDirty = nil, true
+        end
     end
 end
 
@@ -142,13 +160,28 @@ hook.add("input", "ports", function(name, value)
         if ready then attach(name, value) end
     end
 end)
+hook.add("onphysgunpickup", "pickup", function(_, ent)
+    if ent == body then held, cancelSearch, route, step = true, true, nil, nil end
+end)
+hook.add("physgundrop", "drop", function(_, ent)
+    if ent == body then
+        held, recover = false, true
+        body:setFrozen(true)
+        body:getPhysicsObject():setVelocity(zero)
+    end
+end)
+hook.add("onphysgunfreeze", "freeze", function(_, _, ent)
+    if ent == body then held, recover = false, true end
+end)
+
 hook.add("removed", "release", function()
-    -- Runs before Starfall deletes its holograms, so user props survive cleanup.
+    -- User props are independent of hologram lifetime.
     for name in pairs(bindings) do detach(name) end
 end)
 
 local function world(v, p, a)
-    return localToWorld(v, zeroAngle, p, a)
+    local transformed = localToWorld(v, zeroAngle, p, a)
+    return transformed
 end
 local function ground(p, sliced)
     local tr = trace.line(p + up * 24, p - up * 42, filter)
@@ -170,6 +203,17 @@ local function support(p, sliced)
     end
     if maxZ - minZ > C.maxGroundChange then return end
     return Vector(p.x, p.y, total / #samples + C.height)
+end
+
+-- Whole segment, not just a visibility ray: check floor along every shortcut.
+local function corridor(a, b)
+    if not clear(a, b, true) then return false end
+    local count = math.max(1, math.ceil((b - a):getLength() / 32))
+    for i = 1, count - 1 do
+        if cancelSearch then return false end
+        if not support(a + (b - a) * (i / count), true) then return false end
+    end
+    return true
 end
 
 -- Binary heap: no full sort/linear scan of the A* open set.
@@ -204,23 +248,47 @@ local function startPlan(goal)
     local origin = pos
     cancelSearch = false
     planGoal = goal
+    local distance = flatDistance(origin, goal)
+    local chunk = distance > C.horizon
+    local destination = goal
+    if chunk then
+        local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / distance
+        destination = origin + direction * C.horizon
+    end
+    local tolerance = chunk and C.cell * 0.75 or C.followDistance
     route, routeIndex = nil, 1
     navTask = coroutine.wrap(function()
         local start = {x = 0, y = 0, p = origin, g = 0}
         local nodes, heap, expanded = {["0:0"] = start}, {}, 0
-        push(heap, start, flatDistance(origin, goal))
+        push(heap, start, flatDistance(origin, destination))
+        local best = start
+        local function finish(node)
+            local reverse, raw = {}, {}
+            while node.parent do reverse[#reverse + 1] = node.p; node = node.parent end
+            for i = #reverse, 1, -1 do raw[#raw + 1] = reverse[i] end
+            local result, from, index = {}, origin, 1
+            while index <= #raw do
+                if cancelSearch then navTask = nil; return end
+                -- Bounded lookahead, each trace yields to the planner budget.
+                local chosen = index
+                for candidate = math.min(#raw, index + 7), index + 1, -1 do
+                    if corridor(from, raw[candidate]) then chosen = candidate; break end
+                end
+                result[#result + 1], from, index = raw[chosen], raw[chosen], chosen + 1
+            end
+            if not cancelSearch and #result > 0 then route = result end
+            navTask = nil
+        end
         while #heap > 0 and expanded < C.searchNodes do
             if cancelSearch then navTask = nil; return end
             local item = pop(heap)
             local n = item.node
             if not n.closed and item.g == n.g then
                 n.closed, expanded = true, expanded + 1
-                if flatDistance(n.p, goal) <= C.followDistance and math.abs(n.p.z - C.height - goal.z) < 40 then
-                    local reverse = {}
-                    while n.parent do reverse[#reverse + 1] = n.p; n = n.parent end
-                    route = {}
-                    for i = #reverse, 1, -1 do route[#route + 1] = reverse[i] end
-                    navTask = nil
+                if flatDistance(n.p, destination) < flatDistance(best.p, destination) then best = n end
+                if flatDistance(n.p, destination) <= tolerance
+                    and (chunk or math.abs(n.p.z - C.height - destination.z) < 40) then
+                    finish(n)
                     return
                 end
                 for _, d in ipairs(directions) do
@@ -235,13 +303,13 @@ local function startPlan(goal)
                             nodes[key] = node
                         end
                         if node and not node.closed and math.abs(node.p.z - n.p.z) <= C.maxGroundChange then
-                            local cost = n.g + C.cell + math.abs(node.p.z - n.p.z) * 2
+                            local diagonal = d[1] ~= 0 and d[2] ~= 0
+                            local cost = n.g + C.cell * (diagonal and 1.41421356237 or 1) + math.abs(node.p.z - n.p.z) * 2
                             if cost < node.g then
                                 -- Mid-edge footprint: do not connect nodes across a gap.
-                                local mid = support((n.p + node.p) * 0.5, true)
-                                if mid and clear(n.p, node.p, true) then
+                                if corridor(n.p, node.p) then
                                     node.g, node.parent = cost, n
-                                    push(heap, node, cost + math.max(0, flatDistance(node.p, goal) - C.followDistance))
+                                    push(heap, node, cost + math.max(0, flatDistance(node.p, destination) - tolerance))
                                 end
                             end
                         end
@@ -250,6 +318,11 @@ local function startPlan(goal)
                 end
             end
             coroutine.yield()
+        end
+        -- A bounded search may still make useful progress toward a distant goal.
+        if chunk and flatDistance(best.p, destination) < flatDistance(origin, destination) - C.cell then
+            finish(best)
+            return
         end
         navTask = nil
         nextPlan = timer.curtime() + 2 -- don't repeatedly exhaust search on an unreachable goal
@@ -279,18 +352,53 @@ local function solveIK(hip, foot, pole)
     local knee = hip + dir * along + bend * math.sqrt(math.max(0, C.upper * C.upper - along * along))
     return knee, hip + dir * distance
 end
+local lastRigYaw
+local function placePart(leg, index, p, a)
+    local frame = leg.frames[index]
+    leg.parts[index]:setPos(p)
+    frame.p = p
+    if a then leg.parts[index]:setAngles(a); frame.a = a end
+end
 local function drawRig(a)
+    local levelAngle = lastRigYaw ~= yaw and a or nil
     local pole = a:getForward() * C.kneeDirection
+    frames.Body.p, frames.Body.a = pos, a
     for _, leg in ipairs(legs) do
         local hip = world(leg.hip, pos, a)
         local knee, foot = solveIK(hip, leg.foot, pole)
-        -- Constant link lengths: scale only once at construction, never per frame.
-        leg.parts[1]:setPos((hip + knee) * 0.5)
-        leg.parts[1]:setAngles((knee - hip):getAngle())
-        leg.parts[2]:setPos((knee + foot) * 0.5)
-        leg.parts[2]:setAngles((foot - knee):getAngle())
-        -- Knee/foot are static children of links, with no per-frame setters.
+        local upperP, lowerP = (hip + knee) * 0.5, (knee + foot) * 0.5
+        local upperA, lowerA = (knee - hip):getAngle(), (foot - knee):getAngle()
+        placePart(leg, 1, upperP, upperA)
+        placePart(leg, 2, lowerP, lowerA)
+        placePart(leg, 3, knee, levelAngle)
+        placePart(leg, 4, foot, levelAngle)
     end
+    lastRigYaw = yaw
+    updateProps()
+end
+
+local function resetStance(p, angle, settle)
+    cancelSearch, route, step, nextPlan = true, nil, nil, 0
+    pos, yaw = p, angle.y
+    if settle then
+        -- Freeze before reading terrain: an unfrozen dropped chip must not fall.
+        body:setFrozen(true)
+        body:getPhysicsObject():setVelocity(zero)
+        local tr = trace.line(p + up * 24, p - up * 1024, filter)
+        if tr.Hit and not tr.StartSolid and tr.HitNormal.z > 0.75 then
+            pos = Vector(p.x, p.y, tr.HitPos.z + 2 + C.height)
+        end
+        body:setPos(pos)
+        body:setAngles(Angle(0, yaw, 0))
+    end
+    local a = Angle(0, yaw, 0)
+    for _, leg in ipairs(legs) do
+        local home = world(leg.home, pos, a)
+        leg.foot = settle and ground(home) or home
+        if not leg.foot then leg.foot = home end
+    end
+    dirty = true
+    drawRig(a)
 end
 
 local nextPart = 0
@@ -303,16 +411,10 @@ timer.create("build", 0.1, 0, function()
         or part == 2 and Vector(C.lower, 3.5, 3.5)
         or part == 3 and Vector(8, 8, 8) or Vector(7, 7, 4))
     entity:setColor(part == 1 and Color(235, 175, 30) or Color(35, 40, 45))
-    if part <= 2 then
-        entity:setParent(body)
-    else
-        local parent = leg.parts[part == 3 and 1 or 2]
-        local length = part == 3 and C.upper or C.lower
-        entity:setParent(parent)
-        entity:setPos(parent:localToWorld(Vector(length / 2, 0, 0)))
-        entity:setAngles(parent:getAngles())
-    end
+    -- World-space visuals: no inherited scale, stale local transforms or cascade deletion.
     leg.parts[part], anchors[leg.name .. suffixes[part]] = entity, entity
+    local frame = {p = pos, a = zeroAngle}
+    frames[leg.name .. suffixes[part]], leg.frames[part] = frame, frame
     filterDirty = true
     nextPart = nextPart + 1
     if nextPart ~= 16 then return end
@@ -347,12 +449,25 @@ timer.create("walk", C.tick, 0, function()
         return
     end
     rebuildFilter()
+    local actual = body:getPos()
+    local physicallyHeld = body:isPlayerHolding()
+    if physicallyHeld or held then
+        -- isPlayerHolding covers missed pickup events; drop hook clears held.
+        resetStance(actual, body:getAngles(), false)
+        recover = true
+        return
+    end
+    if recover or (actual - pos):getLengthSqr() > 144 or not body:isFrozen() then
+        recover = false
+        resetStance(actual, body:getAngles(), true)
+        return
+    end
     local goal = pilot:getPos()
     local distance = flatDistance(pos, goal)
-    local awake = not hold and pilot:isAlive() and distance < C.senseRange
+    local awake = not hold and pilot:isAlive()
     if not awake then cancelSearch, route = true, nil end
     if awake then
-        if planGoal and flatDistance(goal, planGoal) > C.cell * 1.5 and now >= nextPlan then
+        if route and planGoal and flatDistance(goal, planGoal) > C.cell * 4 and now >= nextPlan then
             cancelSearch, route = true, nil
         end
         if not route and not navTask and distance > C.followDistance + 15 and now >= nextPlan then
@@ -360,7 +475,6 @@ timer.create("walk", C.tick, 0, function()
             nextPlan = now + C.repathDelay
         end
     end
-    velocity = zero
     local changed = dirty
     dirty = false
     if route and route[routeIndex] then
@@ -386,7 +500,6 @@ timer.create("walk", C.tick, 0, function()
                 nextSupport = now + 0.1
             end
             if safe and clear(pos, candidate, false) then
-                velocity = (candidate - pos) / dt
                 pos, changed = candidate, true
             else
                 route, cancelSearch, nextPlan = nil, true, now + 0.15
@@ -405,8 +518,7 @@ timer.create("walk", C.tick, 0, function()
             local entries = {}
             for _, leg in ipairs(legs) do
                 if leg.group == group then
-                    -- Land ahead of the body, rather than chasing a point behind it.
-                    local target = ground(world(leg.home, pos, a) + velocity * (C.stepTime * 0.5))
+                    local target = ground(world(leg.home, pos, a))
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
