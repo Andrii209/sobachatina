@@ -19,6 +19,8 @@
 -- Корпус остаётся ровным при ходьбе; Body оставлен под будущий модуль, оружия пока нет.
 -- Без navmesh; произвольные лабиринты не гарантируются.
 -- Рядом с хозяином: прогулки в nearRadius, паузы и осмотр; Hold=1 отключает всё.
+-- Прогнозный локальный обход с удержанием стороны; A* — резерв для тупиков.
+-- Владелец задаёт область: мелкие перемещения не отменяют уже начатый обход.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
     upper = 43, lower = 43, height = 66,
@@ -29,8 +31,10 @@ local C = {
     jumpSpeed = 340, jumpPrepare = 0.1, jumpSettle = 0.14, jumpCrouch = 3,
     stepDistance = 23, stepTime = 0.26, stepLift = 16,
     kneeDirection = -1, -- прежняя походка: сгиб назад, стопы закреплены в мире
-    followDistance = 110, horizon = 640,
-    nearRadius = 200, followResume = 280, roamRadius = 190, roamStep = 70,
+    followDistance = 160, horizon = 640,
+    senseInterval = 0.12, lookTime = 0.65, avoidLock = 1.4, stuckTime = 3.5,
+    goalSlack = 128, goalRetarget = 800,
+    nearRadius = 200, followResume = 320, roamRadius = 190, roamStep = 70,
     roamSpeed = 32, supportInterval = 0.15,
     cell = 64, halfWidth = 44, maxGroundChange = 18,
     searchNodes = 650, gridRadius = 22,
@@ -56,6 +60,10 @@ local filter, filterDirty = {body, pilot}, true
 local ready, hold, hidden, dirty = false, false, false, true
 local route, routeIndex, navTask, planGoal = nil, 1, nil, nil
 local cancelSearch = false
+local steerTask, steerEpoch, nextSense = nil, 0, 0
+local needGlobal, followAnchor = false, nil
+local avoidance = {active = false, side = 1, lockedUntil = 0, clearCount = 0, progress = 0}
+local fan = {40, 65, 90, 120, 155, 180}
 local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
 local group, step = 1, nil
 local running, moveSpeed, jump, routeJump = false, 0, nil, nil
@@ -82,6 +90,12 @@ for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1
     end
 end
 wire.adjustInputs(portNames, portTypes)
+
+local function resetSteering()
+    steerEpoch, nextSense = steerEpoch + 1, 0
+    avoidance.active, avoidance.clearCount = false, 0
+    needGlobal, followAnchor = false, nil
+end
 
 local function rebuildFilter()
     if not filterDirty then return end
@@ -201,7 +215,7 @@ end
 hook.add("input", "ports", function(name, value)
     if name == "Hold" then
         hold = value ~= 0
-        if hold then cancelSearch, route = true, nil end
+        if hold then cancelSearch, route = true, nil; resetSteering() end
     elseif name == "HideRig" then
         if ready then setHidden(value ~= 0) end
     else
@@ -210,7 +224,7 @@ hook.add("input", "ports", function(name, value)
     end
 end)
 hook.add("onphysgunpickup", "pickup", function(_, ent)
-    if ent == body then held, cancelSearch, route, step = true, true, nil, nil end
+    if ent == body then held, cancelSearch, route, step = true, true, nil, nil; resetSteering() end
 end)
 hook.add("physgundrop", "drop", function(_, ent)
     if ent == body then
@@ -324,6 +338,146 @@ local function jumpLanding(origin, goal)
     end
 end
 
+-- Hull first, then sampled support; rejected headings usually cost only ONE trace.
+-- Uses a separate cancellation epoch: A* cancellation cannot invalidate local steering.
+local function localSegment(a, raw, epoch)
+    if not clear(a, raw, true) then return nil, "obstacle" end
+    if epoch ~= steerEpoch then return end
+    local endpoint = support(raw, true)
+    if not endpoint then return nil, "ground" end
+    if epoch ~= steerEpoch then return end
+    local count = math.max(1, math.ceil(flatDistance(a, endpoint) / 32))
+    for i = 1, count - 1 do
+        if epoch ~= steerEpoch then return end
+        if not support(a + (endpoint - a) * (i / count), true) then return nil, "ground" end
+    end
+    if math.abs(endpoint.z - raw.z) > 1 and not clear(a, endpoint, true) then return end
+    if epoch == steerEpoch then return endpoint end
+end
+
+local function senseAhead(goal, now)
+    if steerTask or jump or routeJump or held or needGlobal then return end
+    local remaining = route and route[routeIndex] and flatDistance(pos, route[routeIndex]) or 0
+    if now < nextSense and remaining > math.max(48, moveSpeed * 0.2) then return end
+    nextSense = now + C.senseInterval
+    local origin, epoch = pos, steerEpoch
+    local target = goal
+    -- Respect a global path's tangent, not a ray to the owner through the wall.
+    local globalRoute = route and route.global
+    -- Reuse the floor corridor already validated for this command; sweep its
+    -- occupied volume for dynamic props, rather than resampling the same floor.
+    local cached = route and route[routeIndex] and (globalRoute or route.steering)
+        and remaining > math.max(64, moveSpeed * (avoidance.active and 0.4 or 0.25))
+    if globalRoute and not avoidance.active then cached = true end
+    if cached then target = route[routeIndex] end
+    local distance = flatDistance(origin, target)
+    if distance < 4 then return end
+    local direction = Vector(target.x - origin.x, target.y - origin.y, 0) / distance
+    local heading = direction:getAngle().y
+    local length = math.clamp(60 + moveSpeed * C.lookTime, 80, 208)
+    if cached then length = math.min(length, distance)
+    elseif not avoidance.active then length = math.min(length, math.max(24, distance - C.followDistance)) end
+    steerTask = coroutine.wrap(function()
+        local function valid()
+            return epoch == steerEpoch and not hold and not companion and not held and not jump
+        end
+        local function publish(point)
+            if not valid() then return end
+            -- Keep the existing A* job, but never let its old result undo a local turn.
+            route, routeIndex, routeJump = {point}, 1, nil
+            route.steering = true
+        end
+        local function run()
+            if cached then
+                if clear(origin, origin + direction * length, true) and valid() then return end
+            end
+            if not valid() then return end
+            -- New headings are referenced to the destination region, not the last
+            -- side-step. Cached sweeps only detect threats; they don't turn us back.
+            direction = Vector(goal.x - origin.x, goal.y - origin.y, 0):getNormalized()
+            heading = direction:getAngle().y
+            length = math.clamp(60 + moveSpeed * C.lookTime, 80, 208)
+            local direct, reason = localSegment(origin, origin + direction * length, epoch)
+            if not valid() then return end
+            local clock = timer.curtime()
+            if not direct and reason == "ground" and not avoidance.active and clock >= nextJump then
+                -- A single short hop probe is allowed for a missing floor. It
+                -- never runs ahead of the immediate solid-obstacle fan.
+                route = nil
+                origin = pos
+                local landing, height = jumpLanding(origin, goal)
+                nextJump = timer.curtime() + 0.8
+                if not valid() then return end
+                if landing then
+                    route, routeIndex = {landing}, 1
+                    routeJump = {from = origin, to = landing, height = height}
+                    return
+                end
+            end
+            if not avoidance.active then
+                if direct then
+                    publish(direct)
+                    return
+                end
+                avoidance.active, avoidance.clearCount = true, 0
+                avoidance.lockedUntil = clock + C.avoidLock
+                avoidance.progress = clock
+                avoidance.progressPos, avoidance.visits, avoidance.visitCount, avoidance.cell = origin, {}, 0, nil
+            else
+                -- Moving away from the owner can be essential around a long wall.
+                -- Detect physical stalls/repeated cells, not lack of owner progress.
+                if not avoidance.progressPos or flatDistance(origin, avoidance.progressPos) > 24 then
+                    avoidance.progress, avoidance.progressPos = clock, origin
+                end
+                local cell = math.floor(origin.x / 96) .. ":" .. math.floor(origin.y / 96)
+                if cell ~= avoidance.cell then
+                    avoidance.cell = cell
+                    avoidance.visits = avoidance.visits or {}
+                    avoidance.visits[cell] = (avoidance.visits[cell] or 0) + 1
+                    avoidance.visitCount = (avoidance.visitCount or 0) + 1
+                    if avoidance.visits[cell] >= 3 then
+                        needGlobal, cancelSearch, nextPlan = true, true, clock
+                        return
+                    end
+                    if avoidance.visitCount > 128 then avoidance.visits, avoidance.visitCount = {}, 0 end
+                end
+                if direct then avoidance.clearCount = avoidance.clearCount + 1 else avoidance.clearCount = 0 end
+                if direct and avoidance.clearCount >= 2 and clock >= avoidance.lockedUntil then
+                    avoidance.active, avoidance.clearCount = false, 0
+                    -- Superseded global searches must wind down without publishing stale paths.
+                    cancelSearch = true
+                    publish(direct)
+                    return
+                end
+                if clock - avoidance.progress > C.stuckTime then
+                    needGlobal, cancelSearch, nextPlan = true, true, clock
+                    return
+                end
+            end
+            -- Stay on one side around the object, including sideways/backward motion.
+            -- Only try the opposite side when the locked side has no safe corridor.
+            for pass = 1, 2 do
+                if pass == 2 and timer.curtime() < avoidance.lockedUntil then break end
+                local side = pass == 1 and avoidance.side or -avoidance.side
+                for _, angle in ipairs(fan) do
+                    if not valid() then return end
+                    local bearing = heading + side * angle
+                    local endpoint = localSegment(origin,
+                        origin + Angle(0, bearing, 0):getForward() * math.min(length, 144), epoch)
+                    if endpoint then
+                        if pass == 2 then avoidance.side, avoidance.lockedUntil = side, timer.curtime() + C.avoidLock end
+                        publish(endpoint)
+                        return
+                    end
+                end
+            end
+            if valid() then needGlobal, cancelSearch, nextPlan = true, true, timer.curtime() end
+        end
+        run()
+        steerTask = nil
+    end)
+end
+
 local function startPlan(goal, prefetch, roaming)
     local origin = pos
     cancelSearch = false
@@ -344,7 +498,8 @@ local function startPlan(goal, prefetch, roaming)
         local landing = support(probe, true)
         if landing and corridor(origin, landing) and not cancelSearch then
             route, routeIndex, routeJump = {landing}, 1, nil
-            route.direct, route.roam = not roaming, roaming
+            route.direct, route.roam, route.global = not roaming, roaming, not roaming
+            needGlobal = false
             navTask = nil
             return
         end
@@ -353,6 +508,7 @@ local function startPlan(goal, prefetch, roaming)
             local target, height = jumpLanding(origin, goal)
             if target and not cancelSearch then
                 route, routeIndex, routeJump = {target}, 1, {from = origin, to = target, height = height}
+                avoidance.active, needGlobal = false, false
                 navTask = nil
                 return
             end
@@ -367,7 +523,7 @@ local function startPlan(goal, prefetch, roaming)
             if cancelSearch then navTask = nil; return end
             if candidate and corridor(origin, candidate) then
                 route, routeIndex, routeJump = {candidate}, 1, nil
-                route.temporary, sideChoice = true, side
+                route.temporary, route.global, sideChoice = true, true, side
                 break
             end
         end
@@ -390,7 +546,8 @@ local function startPlan(goal, prefetch, roaming)
             while index <= #raw do
                 if cancelSearch then navTask = nil; return end
                 -- Bounded lookahead, each trace yields to the planner budget.
-                local chosen = first and nil or index
+                local chosen
+                if not first then chosen = index end
                 for candidate = math.min(#raw, index + 3), first and index or index + 1, -1 do
                     if corridor(from, raw[candidate]) then chosen = candidate; break end
                 end
@@ -398,7 +555,13 @@ local function startPlan(goal, prefetch, roaming)
                 result[#result + 1], from, index = raw[chosen], raw[chosen], chosen + 1
                 first = false
             end
-            if not cancelSearch and #result > 0 then route, routeIndex = result, 1 end
+            if not cancelSearch and needGlobal and #result > 0 then
+                route, routeIndex = result, 1
+                route.global = true
+                needGlobal, avoidance.active = false, false
+                avoidance.clearCount = 0
+                nextSense = timer.curtime() + 0.3
+            end
             navTask = nil
         end
         while #heap > 0 and expanded < C.searchNodes do
@@ -449,18 +612,27 @@ local function startPlan(goal, prefetch, roaming)
             return
         end
         navTask = nil
-        nextPlan = timer.curtime() + 2 -- don't repeatedly exhaust search on an unreachable goal
+        nextPlan = timer.curtime() + 2 -- bound expensive retries, not local movement
+        if needGlobal then
+            -- A bounded A* miss is not a reason to stand still for two seconds.
+            needGlobal, avoidance.active = false, true
+            avoidance.side = -avoidance.side
+            avoidance.lockedUntil = timer.curtime() + C.avoidLock
+            avoidance.progress, avoidance.progressPos = timer.curtime(), pos
+            avoidance.visits, avoidance.visitCount, avoidance.cell = {}, 0, nil
+            nextSense = timer.curtime()
+        end
     end)
 end
 
 timer.create("planner", C.navTick, 0, function()
-    if not navTask then return end
+    if not navTask and not steerTask then return end
     local budget = math.min(C.navBudget, cpuMax() * 0.15)
     local stop = cpuUsed() + budget
     -- Each resume does at most one trace (or a small heap/graph operation).
     for _ = 1, C.navSlices do
-        if not navTask or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
-        navTask()
+        if (not navTask and not steerTask) or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
+        if steerTask then steerTask() else navTask() end
     end
 end)
 
@@ -517,6 +689,7 @@ refreshRig = drawRig
 
 local function resetStance(p, angle, settle)
     cancelSearch, route, step, nextPlan = true, nil, nil, 0
+    resetSteering()
     jump, routeJump, moveSpeed = nil, nil, 0
     companion, nextIdle, lookYaw = false, timer.curtime() + 1, nil
     pos, yaw = p, angle.y
@@ -666,6 +839,7 @@ timer.create("walk", C.tick, 0, function()
     lastTime = now
     if not pilot:isValid() then
         cancelSearch, route = true, nil
+        if steerTask or avoidance.active then resetSteering() end
         for name in pairs(bindings) do detach(name) end
         return
     end
@@ -686,13 +860,18 @@ timer.create("walk", C.tick, 0, function()
     local goal = pilot:getPos()
     local distance = flatDistance(pos, goal)
     local awake = not hold and pilot:isAlive()
-    if not awake then cancelSearch, route = true, nil end
+    if not awake then
+        cancelSearch, route = true, nil
+        if avoidance.active or steerTask then resetSteering() end
+    end
     if distance > C.runStart then running = true elseif distance < C.runStop then running = false end
     if jump then updateJump(dt, now); return end
-    local near = awake and (companion and distance <= C.followResume or distance <= C.nearRadius)
+    local near = awake and not avoidance.active and not needGlobal
+        and (companion and distance <= C.followResume or distance <= C.nearRadius)
     if near ~= companion then
         companion, cancelSearch, route, routeJump = near, true, nil, nil
         nextIdle, nextPlan, lookYaw = now + 0.6, now, nil
+        resetSteering()
     end
     if companion then
         running = false
@@ -702,19 +881,14 @@ timer.create("walk", C.tick, 0, function()
         nearbyDecision(goal, now)
     end
     if awake and not companion then
-        if route and planGoal and flatDistance(goal, planGoal) > C.cell * 4 and now >= nextPlan then
-            cancelSearch, route = true, nil
+        if not followAnchor or (not avoidance.active and flatDistance(goal, followAnchor) > C.goalSlack)
+            or flatDistance(goal, followAnchor) > C.goalRetarget then
+            followAnchor = goal
         end
-        -- Refill a short direct route before reaching its end. Failed prefetch keeps
-        -- the existing safe segment; A* starts once that segment is exhausted.
-        if route and route.direct and route[routeIndex] and not navTask and now >= nextPlan
-            and flatDistance(pos, route[routeIndex]) < math.max(48, moveSpeed * 0.25) and distance > C.followDistance + 48 then
-            startPlan(goal, true)
-            nextPlan = now + 0.05
-        end
-        if not route and not navTask and distance > C.followDistance + 15 and now >= nextPlan then
-            startPlan(goal)
-            nextPlan = now + 0.05
+        senseAhead(followAnchor, now)
+        if needGlobal and not navTask and not steerTask and now >= nextPlan then
+            startPlan(followAnchor)
+            nextPlan = now + 0.1
         end
     end
     local changed = dirty
@@ -723,7 +897,7 @@ timer.create("walk", C.tick, 0, function()
         local newYaw = math.approachAngle(yaw, lookYaw, 35 * dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
-    if awake and not companion and navTask and not route and distance > C.followDistance then
+    if awake and not companion and not avoidance.active and (navTask or steerTask) and not route and distance > C.followDistance then
         local angle = (goal - pos):getAngle().y
         local newYaw = math.approachAngle(yaw, angle, C.turnSpeed * dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
@@ -773,7 +947,8 @@ timer.create("walk", C.tick, 0, function()
             if safe and clear(pos, candidate, false) then
                 pos, changed = candidate, true
             else
-                route, cancelSearch, nextPlan = nil, true, now + 0.05
+                route, cancelSearch, nextPlan = nil, true, now
+                steerEpoch, nextSense = steerEpoch + 1, now
             end
         end
         if not companion and distance < C.followDistance then route = nil end
