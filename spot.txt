@@ -14,15 +14,19 @@
 -- При отключении parent и блокировка снимаются; каркас остаётся в мировых координатах.
 -- Физган: переносите чип, после отпускания стойка строится на новом месте.
 -- Прыгает по проверенной дуге через небольшие препятствия/разрывы.
--- Прыжки кинематические, без navmesh; произвольные лабиринты не гарантируются.
+-- Низкий прыжок: подготовка, плавный отрыв, мягкая посадка; предпочитает малую дугу.
+-- Движение кинематическое, с интерполяцией VPhysics; это не силовой баланс.
+-- Корпус остаётся ровным при ходьбе; Body оставлен под будущий модуль, оружия пока нет.
+-- Без navmesh; произвольные лабиринты не гарантируются.
 -- Рядом с хозяином: прогулки в nearRadius, паузы и осмотр; Hold=1 отключает всё.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
     upper = 43, lower = 43, height = 66,
     hipX = 27, hipY = 26, stanceY = 34,
-    speed = 65, sprint = 170, turnSpeed = 150,
-    runStart = 450, runStop = 240, acceleration = 180,
-    directStep = 128, jumpRange = 256, jumpHeight = 105, jumpTime = 0.85,
+    speed = 110, sprint = 230, turnSpeed = 240,
+    runStart = 360, runStop = 220, acceleration = 600,
+    directStep = 192, jumpRange = 256, jumpHeight = 72, jumpLow = 32,
+    jumpSpeed = 340, jumpPrepare = 0.1, jumpSettle = 0.14, jumpCrouch = 3,
     stepDistance = 23, stepTime = 0.26, stepLift = 16,
     kneeDirection = -1, -- прежняя походка: сгиб назад, стопы закреплены в мире
     followDistance = 110, horizon = 640,
@@ -34,6 +38,13 @@ local C = {
     navSlices = 12
 }
 local body, pilot = chip(), owner()
+local bodyPhysics = body:getPhysicsObject()
+local function moveBody(p, a)
+    if not bodyPhysics:isValid() then bodyPhysics = body:getPhysicsObject() end
+    -- Unlike entity.setPos, PhysObj setters interpolate the processor for clients.
+    bodyPhysics:setPos(p)
+    bodyPhysics:setAngles(a)
+end
 local cube = "models/hunter/blocks/cube025x025x025.mdl"
 local up, zero, zeroAngle = Vector(0, 0, 1), Vector(0, 0, 0), Angle(0, 0, 0)
 local pos, yaw = body:getPos(), body:getAngles().y
@@ -282,8 +293,12 @@ local function flatDistance(a, b)
     return math.sqrt(x * x + y * y)
 end
 
-local function arcPoint(a, b, t)
-    return a + (b - a) * t + up * (4 * C.jumpHeight * t * (1 - t))
+local function arcPoint(a, b, t, height)
+    local blend = t * t * (3 - 2 * t)
+    local lift = math.sin(math.pi * t)
+    -- Zero vertical/horizontal endpoint velocity; starts at the crouched pose.
+    return a + (b - a) * blend
+        + up * ((height or C.jumpHeight) * lift * lift - C.jumpCrouch * (1 - blend))
 end
 local function jumpLanding(origin, goal)
     local distance = flatDistance(origin, goal)
@@ -293,15 +308,18 @@ local function jumpLanding(origin, goal)
         if cancelSearch then return end
         local landing = support(origin + direction * length, true)
         if landing and math.abs(landing.z - origin.z) <= C.maxGroundChange then
-            local last, valid = origin, true
-            local slices = math.max(12, math.ceil(length / 16))
-            for i = 1, slices do
-                if cancelSearch then return end
-                local point = arcPoint(origin, landing, i / slices)
-                if not clear(last, point, true) then valid = false; break end
-                last = point
+            for _, height in ipairs({C.jumpLow, C.jumpHeight}) do
+                local last, valid = origin - up * C.jumpCrouch, true
+                if not clear(origin, last, true) then break end
+                local slices = math.max(16, math.ceil(length / 12))
+                for i = 1, slices do
+                    if cancelSearch then return end
+                    local point = arcPoint(origin, landing, i / slices, height)
+                    if not clear(last, point, true) then valid = false; break end
+                    last = point
+                end
+                if valid then return landing, height end
             end
-            if valid then return landing end
         end
     end
 end
@@ -332,9 +350,9 @@ local function startPlan(goal, prefetch, roaming)
         end
         if prefetch or roaming or cancelSearch then navTask = nil; return end
         if timer.curtime() >= nextJump then
-            local target = jumpLanding(origin, goal)
+            local target, height = jumpLanding(origin, goal)
             if target and not cancelSearch then
-                route, routeIndex, routeJump = {target}, 1, {from = origin, to = target}
+                route, routeIndex, routeJump = {target}, 1, {from = origin, to = target, height = height}
                 navTask = nil
                 return
             end
@@ -524,8 +542,40 @@ local function resetStance(p, angle, settle)
 end
 
 local function updateJump(dt, now)
-    local previousT = jump.t
-    local nextT = math.clamp(previousT + (jump.returning and -1 or 1) * dt / C.jumpTime, 0, 1)
+    local a = Angle(0, yaw, 0)
+    if jump.phase == "prepare" then
+        jump.elapsed = math.min(C.jumpPrepare, jump.elapsed + dt)
+        local t = jump.elapsed / C.jumpPrepare
+        local compression = C.jumpCrouch * t * t * (3 - 2 * t)
+        local candidate = jump.from - up * compression
+        if not clear(pos, candidate, false) then
+            jump, routeJump, route, dirty = nil, nil, nil, true
+            nextJump, nextPlan = now + 0.6, now
+            return
+        end
+        pos = candidate
+        -- Feet stay planted while the leg links compress.
+        moveBody(pos, a)
+        drawRig(a)
+        if t == 1 then jump.phase, jump.elapsed = "flight", 0 end
+        return
+    end
+    if jump.phase == "settle" then
+        jump.elapsed = math.min(C.jumpSettle, jump.elapsed + dt)
+        local t = jump.elapsed / C.jumpSettle
+        local compression = C.jumpCrouch * math.sin(math.pi * t) ^ 2
+        local candidate = jump.landed - up * compression
+        if clear(pos, candidate, false) then pos = candidate end
+        moveBody(pos, a)
+        drawRig(a)
+        if t == 1 then
+            pos = jump.landed
+            jump, routeJump, route, step, dirty = nil, nil, nil, nil, true
+            nextJump, nextPlan = now + 0.5, now
+        end
+        return
+    end
+    local nextT = math.clamp(jump.t + (jump.returning and -1 or 1) * dt / jump.duration, 0, 1)
     if nextT == 1 and not jump.returning then
         local landing = support(jump.to, false)
         if not landing or math.abs(landing.z - jump.to.z) > 4 then
@@ -533,27 +583,27 @@ local function updateJump(dt, now)
             return
         end
     end
-    local candidate = arcPoint(jump.from, jump.to, nextT)
-    if not clear(pos, candidate, false) then
-        -- Reverse the already traversed arc, never teleport through a new obstacle.
-        jump.returning = true
-        return
-    end
+    local candidate = arcPoint(jump.from, jump.to, nextT, jump.height)
+    if not clear(pos, candidate, false) then jump.returning = true; return end
     pos, jump.t = candidate, nextT
-    local a = Angle(0, yaw, 0)
-    for _, leg in ipairs(legs) do
-        leg.foot = world(leg.home, pos, a) + up * (18 * math.sin(nextT * math.pi))
+    local liftBlend = math.min(1, nextT * 4)
+    liftBlend = liftBlend * liftBlend * (3 - 2 * liftBlend)
+    for i, leg in ipairs(legs) do
+        local target = world(leg.home, pos, a) + up * (12 * math.sin(nextT * math.pi) ^ 2)
+        leg.foot = jump.feet[i] + (target - jump.feet[i]) * liftBlend
     end
-    body:setPos(pos)
-    body:setAngles(a)
+    moveBody(pos, a)
     drawRig(a)
     if nextT == 1 or (jump.returning and nextT == 0) then
+        -- A reversed arc ends compressed at takeoff, then rises smoothly to stance.
+        jump.landed = jump.returning and jump.from or jump.to
+        if jump.returning then
+            jump.phase, jump.elapsed = "settle", C.jumpSettle * 0.5
+        else jump.phase, jump.elapsed = "settle", 0 end
         for _, leg in ipairs(legs) do
-            local home = world(leg.home, pos, a)
+            local home = world(leg.home, jump.landed, a)
             leg.foot = ground(home) or home
         end
-        jump, routeJump, route, step, dirty = nil, nil, nil, nil, true
-        nextJump, nextPlan = now + 1.0, now
     end
 end
 
@@ -658,13 +708,13 @@ timer.create("walk", C.tick, 0, function()
         -- Refill a short direct route before reaching its end. Failed prefetch keeps
         -- the existing safe segment; A* starts once that segment is exhausted.
         if route and route.direct and route[routeIndex] and not navTask and now >= nextPlan
-            and flatDistance(pos, route[routeIndex]) < 48 and distance > C.followDistance + 48 then
+            and flatDistance(pos, route[routeIndex]) < math.max(48, moveSpeed * 0.25) and distance > C.followDistance + 48 then
             startPlan(goal, true)
-            nextPlan = now + 0.15
+            nextPlan = now + 0.05
         end
         if not route and not navTask and distance > C.followDistance + 15 and now >= nextPlan then
             startPlan(goal)
-            nextPlan = now + 0.15
+            nextPlan = now + 0.05
         end
     end
     local changed = dirty
@@ -679,6 +729,9 @@ timer.create("walk", C.tick, 0, function()
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
     if route and route[routeIndex] then
+        while route[routeIndex + 1] and flatDistance(pos, route[routeIndex]) < 4 do
+            routeIndex = routeIndex + 1
+        end
         local target = route[routeIndex]
         local delta = target - pos
         local planar = flatDistance(pos, target)
@@ -689,7 +742,10 @@ timer.create("walk", C.tick, 0, function()
         if routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
             local landing = support(routeJump.to, false)
             if landing and math.abs(landing.z - routeJump.to.z) < 4 then
-                jump = {from = pos, to = routeJump.to, t = 0}
+                jump = {from = pos, to = routeJump.to, t = 0, height = routeJump.height,
+                    phase = "prepare", elapsed = 0, feet = {},
+                    duration = math.clamp(flatDistance(pos, routeJump.to) / C.jumpSpeed, 0.48, 0.85)}
+                for i, leg in ipairs(legs) do jump.feet[i] = leg.foot end
                 step, moveSpeed = nil, 0
                 updateJump(dt, now)
             else route, routeJump, nextPlan = nil, nil, now + 0.2 end
@@ -701,10 +757,10 @@ timer.create("walk", C.tick, 0, function()
                 if route.roam then nextIdle, lookUntil, lookYaw = now + math.random(2, 5), now + 1.5, yaw + math.random(-90, 90) end
                 route = nil
             end
-        elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 40 then
+        elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 110 then
             local speed = companion and C.roamSpeed or (running and C.sprint or C.speed)
             moveSpeed = math.min(speed, moveSpeed + C.acceleration * dt)
-            local turnScale = math.max(0.3, 1 - math.abs(math.angleDifference(desiredYaw, yaw)) / 70)
+            local turnScale = math.max(0.25, 1 - math.abs(math.angleDifference(desiredYaw, yaw)) / 160)
             local fraction = math.min(1, moveSpeed * turnScale * dt / planar)
             local candidate = pos + delta * fraction
             local safe = true
@@ -717,7 +773,7 @@ timer.create("walk", C.tick, 0, function()
             if safe and clear(pos, candidate, false) then
                 pos, changed = candidate, true
             else
-                route, cancelSearch, nextPlan = nil, true, now + 0.15
+                route, cancelSearch, nextPlan = nil, true, now + 0.05
             end
         end
         if not companion and distance < C.followDistance then route = nil end
@@ -738,7 +794,7 @@ timer.create("walk", C.tick, 0, function()
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
-            if #entries == 2 then step = {start = now, entries = entries, duration = running and 0.14 or C.stepTime}
+            if #entries == 2 then step = {start = now, entries = entries, duration = math.max(0.11, math.min(C.stepTime, 25 / math.max(moveSpeed, 65)))}
             else group = 3 - group end
         end
     end
@@ -748,6 +804,6 @@ timer.create("walk", C.tick, 0, function()
         for _, e in ipairs(step.entries) do e.leg.foot = e.from + (e.to - e.from) * smooth + lift end
         if t == 1 then step, group, dirty = nil, 3 - group, true end
     end
-    if changed then body:setPos(pos); body:setAngles(a) end
+    if changed then moveBody(pos, a) end
     drawRig(a)
 end)
