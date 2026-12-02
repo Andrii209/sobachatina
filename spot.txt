@@ -19,6 +19,8 @@
 -- Корпус остаётся ровным при ходьбе; Body оставлен под будущий модуль, оружия пока нет.
 -- Без navmesh; произвольные лабиринты не гарантируются.
 -- Рядом с хозяином: прогулки в nearRadius, паузы и осмотр; Hold=1 отключает всё.
+-- Память недавних проходов ограничена memoryLimit и протухает через memoryTTL.
+-- Стороны сравниваются один раз при контакте; дальше выполняется выбранный обход.
 -- Прогнозный локальный обход с удержанием стороны; A* — резерв для тупиков.
 -- Владелец задаёт область: мелкие перемещения не отменяют уже начатый обход.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
@@ -34,6 +36,7 @@ local C = {
     followDistance = 160, horizon = 640,
     senseInterval = 0.12, lookTime = 0.65, avoidLock = 1.4, stuckTime = 3.5,
     goalSlack = 128, goalRetarget = 800,
+    memoryTTL = 15, memoryLimit = 160, exitLook = 640,
     nearRadius = 200, followResume = 320, roamRadius = 190, roamStep = 70,
     roamSpeed = 32, supportInterval = 0.15,
     cell = 64, halfWidth = 44, maxGroundChange = 18,
@@ -64,6 +67,8 @@ local steerTask, steerEpoch, nextSense = nil, 0, 0
 local needGlobal, followAnchor = false, nil
 local avoidance = {active = false, side = 1, lockedUntil = 0, clearCount = 0, progress = 0}
 local fan = {40, 65, 90, 120, 155, 180}
+local memory, memoryQueue, memoryHead, memoryTail = {}, {}, 1, 0
+local lastCell = nil
 local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
 local group, step = 1, nil
 local running, moveSpeed, jump, routeJump = false, 0, nil, nil
@@ -90,6 +95,27 @@ for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1
     end
 end
 wire.adjustInputs(portNames, portTypes)
+
+local function cellKey(p)
+    return math.floor(p.x / 80) .. ":" .. math.floor(p.y / 80)
+end
+local function memoryValue(key, now)
+    local item = memory[key]
+    return item and item.expires > now and item.value or 0
+end
+local function remember(key, amount, now)
+    local item = {value = math.min(8, memoryValue(key, now) + amount), expires = now + (string.sub(key, 1, 1) == "E" and math.min(3, C.memoryTTL) or C.memoryTTL), key = key}
+    memoryTail = memoryTail + 1
+    memory[key], memoryQueue[memoryTail] = item, item
+    while memoryTail - memoryHead + 1 > C.memoryLimit do
+        local old = memoryQueue[memoryHead]
+        if memory[old.key] == old then memory[old.key] = nil end
+        memoryQueue[memoryHead], memoryHead = nil, memoryHead + 1
+    end
+end
+local function edgeKey(p, bearing)
+    return "E" .. cellKey(p) .. ":" .. math.floor((bearing % 360) / 30)
+end
 
 local function resetSteering()
     steerEpoch, nextSense = steerEpoch + 1, 0
@@ -419,7 +445,7 @@ local function senseAhead(goal, now)
                     publish(direct)
                     return
                 end
-                avoidance.active, avoidance.clearCount = true, 0
+                avoidance.active, avoidance.clearCount, avoidance.chooseSide = true, 0, true
                 avoidance.lockedUntil = clock + C.avoidLock
                 avoidance.progress = clock
                 avoidance.progressPos, avoidance.visits, avoidance.visitCount, avoidance.cell = origin, {}, 0, nil
@@ -442,34 +468,80 @@ local function senseAhead(goal, now)
                     if avoidance.visitCount > 128 then avoidance.visits, avoidance.visitCount = {}, 0 end
                 end
                 if direct then avoidance.clearCount = avoidance.clearCount + 1 else avoidance.clearCount = 0 end
-                if direct and avoidance.clearCount >= 2 and clock >= avoidance.lockedUntil then
-                    avoidance.active, avoidance.clearCount = false, 0
-                    -- Superseded global searches must wind down without publishing stale paths.
-                    cancelSearch = true
-                    publish(direct)
-                    return
+                if direct then
+                    local reach = math.min(C.exitLook, math.max(24, flatDistance(origin, goal) - C.followDistance))
+                    local clearBeyond = clear(origin, origin + direction * reach, true)
+                    if not valid() then return end
+                    if clearBeyond and avoidance.clearCount >= 2 and clock >= avoidance.lockedUntil then
+                        local exit = localSegment(origin, origin + direction * reach, epoch)
+                        if not valid() then return end
+                        if exit then
+                            avoidance.active, avoidance.clearCount = false, 0
+                            cancelSearch = true
+                            publish(exit)
+                            return
+                        end
+                    end
+                    -- A small opening between fences is not an instruction to
+                    -- dart back toward the owner. Keep the bypass tangent until
+                    -- the continuation opens up, with full safety validation.
+                    if not clearBeyond and avoidance.heading
+                        and math.abs(math.angleDifference(avoidance.heading, heading)) < 80 then
+                        local tangent = Angle(0, avoidance.heading, 0):getForward()
+                        local carry = localSegment(origin, origin + tangent * math.min(length, 144), epoch)
+                        if not valid() then return end
+                        if carry then publish(carry); return end
+                    end
+                    if clearBeyond then publish(direct); return end
+                    -- The short opening leads back into the same pocket: continue
+                    -- around its lip instead of returning to the owner's ray.
                 end
                 if clock - avoidance.progress > C.stuckTime then
                     needGlobal, cancelSearch, nextPlan = true, true, clock
                     return
                 end
             end
-            -- Stay on one side around the object, including sideways/backward motion.
-            -- Only try the opposite side when the locked side has no safe corridor.
+            -- On first contact, compare up to two SAFE options on each side.
+            -- Then commit to one side; do not rescore/flip at every footstep.
+            local candidates = {}
             for pass = 1, 2 do
-                if pass == 2 and timer.curtime() < avoidance.lockedUntil then break end
+                if pass == 2 and not avoidance.chooseSide then
+                    if #candidates > 0 or timer.curtime() < avoidance.lockedUntil then break end
+                end
                 local side = pass == 1 and avoidance.side or -avoidance.side
+                local testedOnSide = 0
                 for _, angle in ipairs(fan) do
                     if not valid() then return end
                     local bearing = heading + side * angle
-                    local endpoint = localSegment(origin,
-                        origin + Angle(0, bearing, 0):getForward() * math.min(length, 144), epoch)
-                    if endpoint then
-                        if pass == 2 then avoidance.side, avoidance.lockedUntil = side, timer.curtime() + C.avoidLock end
-                        publish(endpoint)
-                        return
+                    if memoryValue(edgeKey(origin, bearing), timer.curtime()) < 3 then
+                        local endpoint = localSegment(origin,
+                            origin + Angle(0, bearing, 0):getForward() * math.min(length, 144), epoch)
+                        if not valid() then return end
+                        if endpoint then
+                            local onward = Vector(goal.x - endpoint.x, goal.y - endpoint.y, 0):getNormalized()
+                            local continuation = clear(endpoint, endpoint + onward * 128, true)
+                            if not valid() then return end
+                            local score = flatDistance(endpoint, goal)
+                                + math.max(0, memoryValue("C" .. cellKey(endpoint), timer.curtime()) - 2) * 24
+                                + (continuation and 0 or 150)
+                            candidates[#candidates + 1] = {p = endpoint, side = side, score = score}
+                            testedOnSide = testedOnSide + 1
+                            if continuation or not avoidance.chooseSide or testedOnSide >= 2 then break end
+                        end
+                        remember(edgeKey(origin, bearing), 1, timer.curtime())
                     end
                 end
+            end
+            if #candidates > 0 then
+                local best = candidates[1]
+                for i = 2, #candidates do if candidates[i].score < best.score then best = candidates[i] end end
+                if avoidance.side ~= best.side or avoidance.chooseSide then
+                    avoidance.side, avoidance.lockedUntil = best.side, timer.curtime() + C.avoidLock
+                end
+                avoidance.chooseSide = false
+                avoidance.heading = (best.p - origin):getAngle().y
+                publish(best.p)
+                return
             end
             if valid() then needGlobal, cancelSearch, nextPlan = true, true, timer.curtime() end
         end
@@ -590,6 +662,7 @@ local function startPlan(goal, prefetch, roaming)
                         if node and not node.closed and math.abs(node.p.z - n.p.z) <= C.maxGroundChange then
                             local diagonal = d[1] ~= 0 and d[2] ~= 0
                             local cost = n.g + C.cell * (diagonal and 1.41421356237 or 1) + math.abs(node.p.z - n.p.z) * 2
+                                + math.max(0, memoryValue("C" .. cellKey(node.p), timer.curtime()) - 2) * 16
                             if cost < node.g then
                                 -- Mid-edge footprint: do not connect nodes across a gap.
                                 if corridor(n.p, node.p) then
@@ -690,6 +763,7 @@ refreshRig = drawRig
 local function resetStance(p, angle, settle)
     cancelSearch, route, step, nextPlan = true, nil, nil, 0
     resetSteering()
+    memory, memoryQueue, memoryHead, memoryTail, lastCell = {}, {}, 1, 0, nil
     jump, routeJump, moveSpeed = nil, nil, 0
     companion, nextIdle, lookYaw = false, timer.curtime() + 1, nil
     pos, yaw = p, angle.y
@@ -947,12 +1021,15 @@ timer.create("walk", C.tick, 0, function()
             if safe and clear(pos, candidate, false) then
                 pos, changed = candidate, true
             else
+                remember(edgeKey(pos, desiredYaw), 2, now)
                 route, cancelSearch, nextPlan = nil, true, now
                 steerEpoch, nextSense = steerEpoch + 1, now
             end
         end
         if not companion and distance < C.followDistance then route = nil end
     end
+    local cell = cellKey(pos)
+    if cell ~= lastCell then remember("C" .. cell, 1, now); lastCell = cell end
     if not route then moveSpeed = 0 end
     if not changed and not step then return end -- idle: no IK/entity writes/traces
     local a = Angle(0, yaw, 0)
