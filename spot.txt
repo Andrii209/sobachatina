@@ -23,11 +23,14 @@
 -- Стороны сравниваются один раз при контакте; дальше выполняется выбранный обход.
 -- Прогнозный локальный обход с удержанием стороны; A* — резерв для тупиков.
 -- Владелец задаёт область: мелкие перемещения не отменяют уже начатый обход.
+-- rigScale/widthScale уменьшают каркас; модель чипа и пользовательские пропы не масштабируются.
+-- Остановка: шаги завершаются, затем стопы плавно доводятся до опорной стойки.
 -- navBudget — бюджет ОДНОГО пакета поиска в секундах, не обещание общего CPU.
 local C = {
-    upper = 43, lower = 43, height = 66,
+    rigScale = 0.70, widthScale = 0.60,
+    upper = 43, lower = 43, height = 66, hipZ = -15,
     hipX = 27, hipY = 26, stanceY = 34,
-    speed = 110, sprint = 230, turnSpeed = 240,
+    speed = 110, sprint = 200, turnSpeed = 240, turnAcceleration = 900,
     runStart = 360, runStop = 220, acceleration = 600,
     directStep = 192, jumpRange = 256, jumpHeight = 72, jumpLow = 32,
     jumpSpeed = 340, jumpPrepare = 0.1, jumpSettle = 0.14, jumpCrouch = 3,
@@ -41,9 +44,16 @@ local C = {
     roamSpeed = 32, supportInterval = 0.15,
     cell = 64, halfWidth = 44, maxGroundChange = 18,
     searchNodes = 650, gridRadius = 22,
-    tick = 0.05, navTick = 0.02, navBudget = 0.0004,
+    tick = 0.05, navTick = 0.02, navBudget = 0.0003,
     navSlices = 12
 }
+-- Scale the procedural chassis, not the processor model or user-owned props.
+for _, key in ipairs({"upper", "lower", "height", "hipX", "hipZ", "stepDistance", "stepLift", "jumpLow", "jumpHeight", "jumpCrouch"}) do
+    C[key] = C[key] * C.rigScale
+end
+C.hipY, C.stanceY = C.hipY * C.widthScale, C.stanceY * C.widthScale
+C.halfWidth = math.ceil(math.sqrt(C.hipX * C.hipX + C.stanceY * C.stanceY) + 2)
+C.restDistance = 2.5 * C.rigScale
 local body, pilot = chip(), owner()
 local bodyPhysics = body:getPhysicsObject()
 local function moveBody(p, a)
@@ -71,18 +81,19 @@ local memory, memoryQueue, memoryHead, memoryTail = {}, {}, 1, 0
 local lastCell = nil
 local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
 local group, step = 1, nil
+local settling, yawRate = true, 0
 local running, moveSpeed, jump, routeJump = false, 0, nil, nil
 local nextJump = 0
 local companion, nextIdle, lookYaw, lookUntil = false, 0, nil, 0
 local h = C.halfWidth
-local hullMin, hullMax = Vector(-h, -h, -C.height + 5), Vector(h, h, 16)
+local hullMin, hullMax = Vector(-h, -h, -C.height + 5 * C.rigScale), Vector(h, h, 16 * C.rigScale)
 local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
 local directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, 1}, {-1, -1}, {1, -1}}
 local portNames, portTypes = {"Hold", "HideRig", "Body"}, {"NORMAL", "NORMAL", "ENTITY"}
 local suffixes = {"Upper", "Lower", "Knee", "Foot"}
 for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1, 1, 2, "RL"}}) do
     local leg = {
-        hip = Vector(spec[1] * C.hipX, spec[2] * C.hipY, -15),
+        hip = Vector(spec[1] * C.hipX, spec[2] * C.hipY, C.hipZ),
         home = Vector(spec[1] * C.hipX, spec[2] * C.stanceY, -C.height),
         group = spec[3], name = spec[4], parts = {}, frames = {}, keys = {}, boundCount = 0
     }
@@ -268,9 +279,31 @@ hook.add("removed", "release", function()
     for name in pairs(bindings) do detach(name) end
 end)
 
+local rotationYaw, rotationCos, rotationSin
+local function basis(y)
+    if rotationYaw ~= y then
+        local radians = y * (math.pi / 180)
+        rotationYaw, rotationCos, rotationSin = y, math.cos(radians), math.sin(radians)
+    end
+end
 local function world(v, p, a)
-    local transformed = localToWorld(v, zeroAngle, p, a)
-    return transformed
+    basis(a.y)
+    return Vector(p.x + v.x * rotationCos - v.y * rotationSin,
+        p.y + v.x * rotationSin + v.y * rotationCos, p.z + v.z)
+end
+-- Braking-distance limited angular velocity: idle turns finish rather than
+-- cutting off at a timer deadline, and navigation can change heading smoothly.
+local function turnToward(target, rate, acceleration, dt)
+    local error = math.angleDifference(target, yaw)
+    local desired = math.min(rate, math.sqrt(2 * acceleration * math.abs(error)))
+        * (error < 0 and -1 or 1)
+    yawRate = yawRate + math.clamp(desired - yawRate, -acceleration * dt, acceleration * dt)
+    local amount = yawRate * dt
+    if math.abs(error) < 0.05 or (amount * error >= 0 and math.abs(amount) >= math.abs(error)) then
+        yawRate = 0
+        return yaw + error
+    end
+    return yaw + amount
 end
 local function ground(p, sliced)
     local tr = trace.line(p + up * 24, p - up * 42, filter)
@@ -709,17 +742,29 @@ timer.create("planner", C.navTick, 0, function()
     end
 end)
 
-local function solveIK(hip, foot, pole)
-    local delta = foot - hip
-    local length = delta:getLength()
-    local dir = length > 0.001 and delta / length or Vector(0, 0, -1)
-    local distance = math.clamp(length, math.abs(C.upper - C.lower) + 0.01, C.upper + C.lower - 0.01)
-    local bend = pole - dir * pole:dot(dir)
-    if bend:getLengthSqr() < 0.00001 then bend = Vector(0, 1, 0) - dir * dir.y end
-    bend = bend:getNormalized()
-    local along = (C.upper * C.upper - C.lower * C.lower + distance * distance) / (2 * distance)
-    local knee = hip + dir * along + bend * math.sqrt(math.max(0, C.upper * C.upper - along * along))
-    return knee, hip + dir * distance
+local upperSquared, lowerSquared = C.upper * C.upper, C.lower * C.lower
+local function solveIK(hip, foot, poleX, poleY)
+    local dx, dy, dz = foot.x - hip.x, foot.y - hip.y, foot.z - hip.z
+    local raw = math.sqrt(dx * dx + dy * dy + dz * dz)
+    local nx, ny, nz = 0, 0, -1
+    if raw > 0.001 then nx, ny, nz = dx / raw, dy / raw, dz / raw end
+    local distance = math.clamp(raw, math.abs(C.upper - C.lower) + 0.01, C.upper + C.lower - 0.01)
+    local dot = poleX * nx + poleY * ny
+    local bx, by, bz = poleX - nx * dot, poleY - ny * dot, -nz * dot
+    local squared = bx * bx + by * by + bz * bz
+    if squared < 0.00001 then
+        if math.abs(nz) < 0.9 then bx, by, bz = -nx * nz, -ny * nz, 1 - nz * nz
+        else bx, by, bz = -nx * ny, 1 - ny * ny, -nz * ny end
+        squared = bx * bx + by * by + bz * bz
+    end
+    local along = (upperSquared - lowerSquared + distance * distance) / (2 * distance)
+    local bend = math.sqrt(math.max(0, upperSquared - along * along) / squared)
+    local knee = Vector(hip.x + nx * along + bx * bend,
+        hip.y + ny * along + by * bend, hip.z + nz * along + bz * bend)
+    -- Keep reachable planted feet exact: no floating point drift/fidget steps.
+    local endPoint = foot
+    if raw ~= distance then endPoint = Vector(hip.x + nx * distance, hip.y + ny * distance, hip.z + nz * distance) end
+    return knee, endPoint
 end
 local function placePart(leg, index, p, a)
     local frame = leg.frames[index]
@@ -741,13 +786,16 @@ local function placePart(leg, index, p, a)
     end
 end
 local function drawRig(a, force)
-    local pole = a:getForward() * C.kneeDirection
+    basis(a.y)
+    local poleX, poleY = rotationCos * C.kneeDirection, rotationSin * C.kneeDirection
     frames.Body.p, frames.Body.a = pos, a
     for _, leg in ipairs(legs) do
-        if not hidden or force or leg.boundCount > 0 then
+        local poseChanged = force or not leg.posePos or (pos - leg.posePos):getLengthSqr() > 0.000001
+            or leg.poseYaw ~= yaw or not leg.poseFoot or (leg.foot - leg.poseFoot):getLengthSqr() > 0.000001
+        if (not hidden or force or leg.boundCount > 0) and poseChanged then
             local levelAngle = (force or leg.rigYaw ~= yaw) and a or nil
             local hip = world(leg.hip, pos, a)
-            local knee, foot = solveIK(hip, leg.foot, pole)
+            local knee, foot = solveIK(hip, leg.foot, poleX, poleY)
             local upperP, lowerP = (hip + knee) * 0.5, (knee + foot) * 0.5
             local upperA, lowerA = (knee - hip):getAngle(), (foot - knee):getAngle()
             placePart(leg, 1, upperP, upperA)
@@ -755,6 +803,7 @@ local function drawRig(a, force)
             placePart(leg, 3, knee, levelAngle)
             placePart(leg, 4, foot, levelAngle)
             leg.rigYaw = yaw
+            leg.posePos, leg.poseYaw, leg.poseFoot = pos, yaw, leg.foot
         end
     end
 end
@@ -765,6 +814,7 @@ local function resetStance(p, angle, settle)
     resetSteering()
     memory, memoryQueue, memoryHead, memoryTail, lastCell = {}, {}, 1, 0, nil
     jump, routeJump, moveSpeed = nil, nil, 0
+    settling, yawRate = true, 0
     companion, nextIdle, lookYaw = false, timer.curtime() + 1, nil
     pos, yaw = p, angle.y
     if settle then
@@ -860,9 +910,9 @@ timer.create("build", 0.1, 0, function()
     local li, part = math.floor(nextPart / 4) + 1, nextPart % 4 + 1
     local leg = legs[li]
     local entity = hologram.create(pos, zeroAngle, cube)
-    entity:setSize(part == 1 and Vector(C.upper, 5, 5)
-        or part == 2 and Vector(C.lower, 3.5, 3.5)
-        or part == 3 and Vector(8, 8, 8) or Vector(7, 7, 4))
+    entity:setSize(part == 1 and Vector(C.upper, 5 * C.rigScale, 5 * C.rigScale)
+        or part == 2 and Vector(C.lower, 3.5 * C.rigScale, 3.5 * C.rigScale)
+        or part == 3 and Vector(8, 8, 8) * C.rigScale or Vector(7, 7, 4) * C.rigScale)
     entity:setColor(part == 1 and Color(235, 175, 30) or Color(35, 40, 45))
     -- World-space visuals: no inherited scale, stale local transforms or cascade deletion.
     leg.parts[part], anchors[leg.name .. suffixes[part]] = entity, entity
@@ -893,6 +943,7 @@ end)
 
 local function nearbyDecision(goal, now)
     if route or navTask or now < nextIdle then return end
+    if lookYaw and math.abs(math.angleDifference(lookYaw, yaw)) > 1 and now < lookUntil + 2 then return end
     nextIdle = now + math.random(3, 6)
     lookYaw, lookUntil = yaw + math.random(-100, 100), now + 1.8
     if math.random() < 0.35 then return end
@@ -909,6 +960,7 @@ end
 timer.create("walk", C.tick, 0, function()
     if not ready then return end
     local now = timer.curtime()
+    local previousPos, previousYaw = pos, yaw
     local dt = math.min(now - lastTime, 0.1)
     lastTime = now
     if not pilot:isValid() then
@@ -965,15 +1017,19 @@ timer.create("walk", C.tick, 0, function()
             nextPlan = now + 0.1
         end
     end
+    local forceRig = dirty
     local changed = dirty
+    local turned = false
     dirty = false
-    if companion and not route and lookYaw and now < lookUntil then
-        local newYaw = math.approachAngle(yaw, lookYaw, 35 * dt)
+    if companion and not route and lookYaw and (now < lookUntil or math.abs(math.angleDifference(lookYaw, yaw)) > 0.1) then
+        turned = true
+        local newYaw = turnToward(lookYaw, 35, 180, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
     if awake and not companion and not avoidance.active and (navTask or steerTask) and not route and distance > C.followDistance then
         local angle = (goal - pos):getAngle().y
-        local newYaw = math.approachAngle(yaw, angle, C.turnSpeed * dt)
+        turned = true
+        local newYaw = turnToward(angle, C.turnSpeed, C.turnAcceleration, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
     if route and route[routeIndex] then
@@ -984,7 +1040,8 @@ timer.create("walk", C.tick, 0, function()
         local delta = target - pos
         local planar = flatDistance(pos, target)
         local desiredYaw = planar > 0.01 and delta:getAngle().y or yaw
-        local newYaw = math.approachAngle(yaw, desiredYaw, C.turnSpeed * dt)
+        turned = true
+        local newYaw = turnToward(desiredYaw, C.turnSpeed, C.turnAcceleration, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
         -- Rotate independently: a missing foothold must not prevent turning away.
         if routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
@@ -994,7 +1051,7 @@ timer.create("walk", C.tick, 0, function()
                     phase = "prepare", elapsed = 0, feet = {},
                     duration = math.clamp(flatDistance(pos, routeJump.to) / C.jumpSpeed, 0.48, 0.85)}
                 for i, leg in ipairs(legs) do jump.feet[i] = leg.foot end
-                step, moveSpeed = nil, 0
+                step, moveSpeed, yawRate = nil, 0, 0
                 updateJump(dt, now)
             else route, routeJump, nextPlan = nil, nil, now + 0.2 end
             return
@@ -1031,31 +1088,54 @@ timer.create("walk", C.tick, 0, function()
     local cell = cellKey(pos)
     if cell ~= lastCell then remember("C" .. cell, 1, now); lastCell = cell end
     if not route then moveSpeed = 0 end
-    if not changed and not step then return end -- idle: no IK/entity writes/traces
+    if not turned and math.abs(yawRate) > 0.01 then
+        yawRate = yawRate + math.clamp(-yawRate, -C.turnAcceleration * dt, C.turnAcceleration * dt)
+        yaw = yaw + yawRate * dt
+        changed = true
+    end
+    local movingPose = (pos - previousPos):getLengthSqr() > 0.000001
+        or math.abs(math.angleDifference(yaw, previousYaw)) > 0.001
+    if movingPose then settling = true end
+    if not changed and not step and not settling then return end
     local a = Angle(0, yaw, 0)
     if not step then
-        local needed = false
+        local threshold = movingPose and (running and 16 * C.rigScale or C.stepDistance) or C.restDistance
+        local errors, needed = {0, 0}, false
         for _, leg in ipairs(legs) do
-            if (leg.foot - world(leg.home, pos, a)):getLengthSqr() > (running and 16 or C.stepDistance) ^ 2 then needed = true end
+            local home = world(leg.home, pos, a)
+            leg.targetHome = home
+            local x, y = leg.foot.x - home.x, leg.foot.y - home.y
+            -- Terrain height is NOT stance error: slopes used to cause endless idle steps.
+            leg.stanceError = x * x + y * y
+            if leg.stanceError > threshold * threshold then
+                errors[leg.group], needed = errors[leg.group] + leg.stanceError, true
+            end
         end
         if needed then
+            if errors[group] == 0 then group = 3 - group end
             local entries = {}
             for _, leg in ipairs(legs) do
-                if leg.group == group then
-                    local target = ground(world(leg.home, pos, a))
+                if leg.group == group and (movingPose or leg.stanceError > C.restDistance * C.restDistance) then
+                    local target = ground(leg.targetHome)
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
-            if #entries == 2 then step = {start = now, entries = entries, duration = math.max(0.11, math.min(C.stepTime, 25 / math.max(moveSpeed, 65)))}
-            else group = 3 - group end
-        end
+            if #entries > 0 then
+                step = {start = now, entries = entries,
+                    duration = math.max(C.tick * 1.5, math.min(C.stepTime, 25 * C.rigScale / math.max(moveSpeed, 65)))}
+            else settling = false end -- no safe replant: keep the existing support, don't fidget
+        elseif not movingPose then settling = false end
     end
     if step then
         local t = math.clamp((now - step.start) / step.duration, 0, 1)
-        local smooth, lift = t * t * (3 - 2 * t), up * (math.sin(t * math.pi) * C.stepLift)
-        for _, e in ipairs(step.entries) do e.leg.foot = e.from + (e.to - e.from) * smooth + lift end
-        if t == 1 then step, group, dirty = nil, 3 - group, true end
+        local smooth = t * t * (3 - 2 * t)
+        local lift = up * (16 * C.stepLift * t * t * (1 - t) * (1 - t))
+        for _, e in ipairs(step.entries) do
+            e.leg.foot = t == 1 and e.to or e.from + (e.to - e.from) * smooth + lift
+        end
+        if t == 1 then step, group, settling = nil, 3 - group, true end
     end
-    if changed then moveBody(pos, a) end
-    drawRig(a)
+    if movingPose then moveBody(pos, a) end
+    drawRig(a, forceRig)
+
 end)
