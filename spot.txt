@@ -2,18 +2,18 @@
 --@author Andrii209
 --@server
 --@model models/spacecode/sfchip.mdl
-
 -- Wire: Gun ENTITY — оружие; Fire NORMAL -> вход спуска пушки.
 -- Достаточно соединить Fire с пушкой: единственная подключённая пушка определяется автоматически.
 -- TurretProp/PitchProp ENTITY — декор башни; выходы TurretYaw/TurretPitch/GunMount ENTITY — кости.
+-- Debug=1: неподвижная монтажная поза + Setup; выключает навигацию, поиск целей и огонь.
 -- Setup=1: робот паркуется, огонь выключен. Физганом двигайте TurretProp и Gun отдельно.
 -- Setup=0: после отпускания физгана крепления восстанавливаются. Safe=1 запрещает огонь.
 -- TurretOffset/GunOffset VECTOR, TurretAngles/GunAngles ANGLE — независимая настройка через Wire.
 -- NPC: только живые и враждебные владельцу; игроки из Whitelist не выбираются целью.
 -- Hold=1 паркует робота, HideRig=1 скрывает каркас. Кости ног: FL/FR/RL/RR + Upper/Lower/Knee/Foot.
-
 -- ==================== НАСТРОЙКИ ====================
 local Settings = {
+    Customize = {enabled = false, stanceWidth = 1.25}, -- монтажная поза, или вход Debug=1
     -- Размеры каркаса (модель чипа и ваши пропы не масштабируются)
     Chassis = {scale = 0.70, width = 0.60},
     -- Скорость и поведение рядом с владельцем
@@ -21,17 +21,16 @@ local Settings = {
     Companion = {near = 200, resume = 320, walkRadius = 190},
     -- Общий шарнир башни: X вперёд, Y влево, Z вверх, относительно чипа
     Turret = {position = Vector(0, 0, 10), angles = Angle(0, 0, 0),
-        pitchPivot = Vector(3, 0, 5), yawSpeed = 120, pitchSpeed = 90,
+        pitchPivot = Vector(3, 0, 5), yawSpeed = 60, pitchSpeed = 45,
         elevationMin = -20, elevationMax = 70},
     -- Белый список: точные ники (без учёта регистра), SteamID или SteamID64 строками.
     -- Пример: names = {"Friend"}, steamIDs = {"STEAM_0:1:123456", "76561198000000000"}
     Whitelist = {names = {}, steamIDs = {}},
     -- Оружие: модель должна стрелять вдоль своей оси X.
     Weapon = {position = Vector(12, 0, 0), angles = Angle(0, 0, 0),
-        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2,
+        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2, lockTime = 0.35, scanInterval = 0.4,
         trigger = "Fire", autoWire = true, enabled = true}
 }
-
 -- ==================== ДВИЖОК (не настройки) ====================
 local STEP_HEIGHT, SEARCH_BUDGET = 18, 0.0003
 local C = {
@@ -55,7 +54,6 @@ local C = {
     tick = 0.05, navTick = 0.02,
     navSlices = 12
 }
--- Scale the procedural chassis, not the processor model or user-owned props.
 for _, key in ipairs({"upper", "lower", "height", "hipX", "hipZ", "stepDistance", "stepLift", "jumpLow", "jumpHeight", "jumpCrouch"}) do
     C[key] = C[key] * C.rigScale
 end
@@ -66,7 +64,6 @@ local body, pilot = chip(), owner()
 local bodyPhysics = body:getPhysicsObject()
 local function moveBody(p, a)
     if not bodyPhysics:isValid() then bodyPhysics = body:getPhysicsObject() end
-    -- Unlike entity.setPos, PhysObj setters interpolate the processor for clients.
     bodyPhysics:setPos(p)
     bodyPhysics:setAngles(a)
 end
@@ -80,6 +77,7 @@ local turret = {nodes = {}, ready = false, setup = false, wantSetup = false, saf
     yaw = 0, pitch = 0, nextScan = 0, fire = 0, rootPos = Settings.Turret.position,
     rootAng = Settings.Turret.angles, gunPos = Settings.Weapon.position, gunAng = Settings.Weapon.angles}
 local stopFire, setSetup, connectGun
+local debugWanted, debugActive = Settings.Customize.enabled, false
 local held, recover = false, false
 local filter, filterDirty = {body, pilot}, true
 local ready, hold, hidden, dirty = false, false, false, true
@@ -118,7 +116,7 @@ for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1
     end
 end
 for _, port in ipairs({{"TurretProp", "ENTITY"}, {"PitchProp", "ENTITY"}, {"Gun", "ENTITY"},
-    {"Setup", "NORMAL"}, {"Safe", "NORMAL"}, {"TurretOffset", "VECTOR"}, {"GunOffset", "VECTOR"},
+    {"Debug", "NORMAL"}, {"Setup", "NORMAL"}, {"Safe", "NORMAL"}, {"TurretOffset", "VECTOR"}, {"GunOffset", "VECTOR"},
     {"TurretAngles", "ANGLE"}, {"GunAngles", "ANGLE"}}) do
     portNames[#portNames + 1], portTypes[#portTypes + 1] = port[1], port[2]
 end
@@ -126,7 +124,6 @@ wire.adjustInputs(portNames, portTypes)
 wire.adjustOutputs({"Fire", "Aimed", "Target", "TurretYaw", "TurretPitch", "GunMount"},
     {"NORMAL", "NORMAL", "ENTITY", "ENTITY", "ENTITY", "ENTITY"})
 wire.ports.Fire, wire.ports.Aimed = 0, 0
-
 local function cellKey(p)
     return math.floor(p.x / 80) .. ":" .. math.floor(p.y / 80)
 end
@@ -147,13 +144,11 @@ end
 local function edgeKey(p, bearing)
     return "E" .. cellKey(p) .. ":" .. math.floor((bearing % 360) / 30)
 end
-
 local function resetSteering()
     steerEpoch, nextSense = steerEpoch + 1, 0
     avoidance.active, avoidance.clearCount = false, 0
     needGlobal, followAnchor = false, nil
 end
-
 local function rebuildFilter()
     if not filterDirty then return end
     filter = {body, pilot}
@@ -166,7 +161,6 @@ local function rebuildFilter()
     for _, node in ipairs(turret.nodes) do filter[#filter + 1] = node end
     filterDirty = false
 end
-
 local function detach(name)
     local b = bindings[name]
     if not b then return end
@@ -192,7 +186,6 @@ local function detach(name)
     local leg = slotLeg[name]
     if leg then leg.boundCount = math.max(0, leg.boundCount - 1) end
 end
-
 local function attach(name, ent)
     local anchor = anchors[name]
     if not anchor then return end
@@ -213,11 +206,9 @@ local function attach(name, ent)
         if ent:getParent():isValid() then error("Unparent prop first") end
         frozen = not phys:isMoveable()
         ent:setFrozen(true)
-        -- A fully hidden, unused leg has no per-frame IK; refresh once on connect.
         if hidden and slotLeg[name] and slotLeg[name].boundCount == 0 and refreshRig then
             refreshRig(Angle(0, yaw, 0), true)
         end
-        -- Snap BEFORE parenting so Starfall's stored parent transform is zero too.
         local frame = frames[name]
         if name == "Gun" or name == "TurretProp" or name == "PitchProp" then
             frame = {p = anchor:getPos(), a = anchor:getAngles()}
@@ -249,8 +240,6 @@ local function attach(name, ent)
         print(name .. ": " .. tostring(err))
     end
 end
-
--- Only a slow integrity guard; no per-frame prop teleporting.
 timer.create("attachments", 0.5, 0, function()
     for name, binding in pairs(bindings) do
         local ent = binding.ent
@@ -269,7 +258,6 @@ timer.create("attachments", 0.5, 0, function()
         elseif not ent:isValid() then detach(name) end
     end
 end)
-
 local function setHidden(value)
     if hidden == value then return end
     hidden, dirty = value, true
@@ -281,11 +269,13 @@ local function setHidden(value)
         end
     end
 end
-
 hook.add("input", "ports", function(name, value)
     if name == "Hold" then
         hold = value ~= 0
         if hold then cancelSearch, route = true, nil; resetSteering() end
+    elseif name == "Debug" then
+        debugWanted = Settings.Customize.enabled or value ~= 0
+        if debugWanted and stopFire then stopFire() end
     elseif name == "Setup" then
         turret.wantSetup = value ~= 0
         if turret.wantSetup and stopFire then stopFire() end
@@ -325,13 +315,10 @@ hook.add("onphysgunfreeze", "freeze", function(_, _, ent)
     if ent == body then held, recover = false, true end
     if turret.setup and bindings.Gun and bindings.Gun.ent == ent then turret.captureGun = true end
 end)
-
 hook.add("removed", "release", function()
-    -- Detach BEFORE Starfall deletes its holograms, preserving user props.
     if stopFire then pcall(stopFire) end
     for name in pairs(bindings) do detach(name) end
 end)
-
 local rotationYaw, rotationCos, rotationSin
 local function basis(y)
     if rotationYaw ~= y then
@@ -344,8 +331,6 @@ local function world(v, p, a)
     return Vector(p.x + v.x * rotationCos - v.y * rotationSin,
         p.y + v.x * rotationSin + v.y * rotationCos, p.z + v.z)
 end
--- Braking-distance limited angular velocity: idle turns finish rather than
--- cutting off at a timer deadline, and navigation can change heading smoothly.
 local function turnToward(target, rate, acceleration, dt)
     local error = math.angleDifference(target, yaw)
     local desired = math.min(rate, math.sqrt(2 * acceleration * math.abs(error)))
@@ -379,8 +364,6 @@ local function support(p, sliced)
     if maxZ - minZ > STEP_HEIGHT then return end
     return Vector(p.x, p.y, total / #samples + C.height)
 end
-
--- Whole segment, not just a visibility ray: check floor along every shortcut.
 local function corridor(a, b)
     if not clear(a, b, true) then return false end
     local count = math.max(1, math.ceil((b - a):getLength() / 32))
@@ -390,8 +373,6 @@ local function corridor(a, b)
     end
     return true
 end
-
--- Binary heap: no full sort/linear scan of the A* open set.
 local function push(heap, node, score)
     local item, i = {node = node, score = score, g = node.g}, #heap + 1
     while i > 1 do
@@ -418,11 +399,9 @@ local function flatDistance(a, b)
     local x, y = a.x - b.x, a.y - b.y
     return math.sqrt(x * x + y * y)
 end
-
 local function arcPoint(a, b, t, height)
     local blend = t * t * (3 - 2 * t)
     local lift = math.sin(math.pi * t)
-    -- Zero vertical/horizontal endpoint velocity; starts at the crouched pose.
     return a + (b - a) * blend
         + up * ((height or C.jumpHeight) * lift * lift - C.jumpCrouch * (1 - blend))
 end
@@ -449,9 +428,6 @@ local function jumpLanding(origin, goal)
         end
     end
 end
-
--- Hull first, then sampled support; rejected headings usually cost only ONE trace.
--- Uses a separate cancellation epoch: A* cancellation cannot invalidate local steering.
 local function localSegment(a, raw, epoch)
     if not clear(a, raw, true) then return nil, "obstacle" end
     if epoch ~= steerEpoch then return end
@@ -466,7 +442,6 @@ local function localSegment(a, raw, epoch)
     if math.abs(endpoint.z - raw.z) > 1 and not clear(a, endpoint, true) then return end
     if epoch == steerEpoch then return endpoint end
 end
-
 local function senseAhead(goal, now)
     if steerTask or jump or routeJump or held or needGlobal then return end
     local remaining = route and route[routeIndex] and flatDistance(pos, route[routeIndex]) or 0
@@ -474,10 +449,7 @@ local function senseAhead(goal, now)
     nextSense = now + C.senseInterval
     local origin, epoch = pos, steerEpoch
     local target = goal
-    -- Respect a global path's tangent, not a ray to the owner through the wall.
     local globalRoute = route and route.global
-    -- Reuse the floor corridor already validated for this command; sweep its
-    -- occupied volume for dynamic props, rather than resampling the same floor.
     local cached = route and route[routeIndex] and (globalRoute or route.steering)
         and remaining > math.max(64, moveSpeed * (avoidance.active and 0.4 or 0.25))
     if globalRoute and not avoidance.active then cached = true end
@@ -495,7 +467,6 @@ local function senseAhead(goal, now)
         end
         local function publish(point)
             if not valid() then return end
-            -- Keep the existing A* job, but never let its old result undo a local turn.
             route, routeIndex, routeJump = {point}, 1, nil
             route.steering = true
         end
@@ -504,8 +475,6 @@ local function senseAhead(goal, now)
                 if clear(origin, origin + direction * length, true) and valid() then return end
             end
             if not valid() then return end
-            -- New headings are referenced to the destination region, not the last
-            -- side-step. Cached sweeps only detect threats; they don't turn us back.
             direction = Vector(goal.x - origin.x, goal.y - origin.y, 0):getNormalized()
             heading = direction:getAngle().y
             length = math.clamp(60 + moveSpeed * C.lookTime, 80, 208)
@@ -513,8 +482,6 @@ local function senseAhead(goal, now)
             if not valid() then return end
             local clock = timer.curtime()
             if not direct and reason == "ground" and not avoidance.active and clock >= nextJump then
-                -- A single short hop probe is allowed for a missing floor. It
-                -- never runs ahead of the immediate solid-obstacle fan.
                 route = nil
                 origin = pos
                 local landing, height = jumpLanding(origin, goal)
@@ -536,8 +503,6 @@ local function senseAhead(goal, now)
                 avoidance.progress = clock
                 avoidance.progressPos, avoidance.visits, avoidance.visitCount, avoidance.cell = origin, {}, 0, nil
             else
-                -- Moving away from the owner can be essential around a long wall.
-                -- Detect physical stalls/repeated cells, not lack of owner progress.
                 if not avoidance.progressPos or flatDistance(origin, avoidance.progressPos) > 24 then
                     avoidance.progress, avoidance.progressPos = clock, origin
                 end
@@ -568,9 +533,6 @@ local function senseAhead(goal, now)
                             return
                         end
                     end
-                    -- A small opening between fences is not an instruction to
-                    -- dart back toward the owner. Keep the bypass tangent until
-                    -- the continuation opens up, with full safety validation.
                     if not clearBeyond and avoidance.heading
                         and math.abs(math.angleDifference(avoidance.heading, heading)) < 80 then
                         local tangent = Angle(0, avoidance.heading, 0):getForward()
@@ -579,16 +541,12 @@ local function senseAhead(goal, now)
                         if carry then publish(carry); return end
                     end
                     if clearBeyond then publish(direct); return end
-                    -- The short opening leads back into the same pocket: continue
-                    -- around its lip instead of returning to the owner's ray.
                 end
                 if clock - avoidance.progress > C.stuckTime then
                     needGlobal, cancelSearch, nextPlan = true, true, clock
                     return
                 end
             end
-            -- On first contact, compare up to two SAFE options on each side.
-            -- Then commit to one side; do not rescore/flip at every footstep.
             local candidates = {}
             for pass = 1, 2 do
                 if pass == 2 and not avoidance.chooseSide then
@@ -635,7 +593,6 @@ local function senseAhead(goal, now)
         steerTask = nil
     end)
 end
-
 local function startPlan(goal, prefetch, roaming)
     local origin = pos
     cancelSearch = false
@@ -650,7 +607,6 @@ local function startPlan(goal, prefetch, roaming)
     local tolerance = chunk and C.cell * 0.75 or C.followDistance
     if not prefetch then route, routeIndex, routeJump = nil, 1, nil end
     navTask = coroutine.wrap(function()
-        -- Fast path: a short verified heading, not a complete grid search.
         local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / math.max(distance, 0.001)
         local probe = roaming and goal or origin + direction * math.min(C.directStep, math.max(0, distance - C.followDistance))
         local landing = support(probe, true)
@@ -671,8 +627,6 @@ local function startPlan(goal, prefetch, roaming)
                 return
             end
         end
-        -- Take a verified lateral step WHILE A* works, not after the full search.
-        -- This is one temporary segment, never a replacement for global routing.
         local sideChoice = 0
         local heading = direction:getAngle().y
         for _, side in ipairs({1, -1}) do
@@ -694,7 +648,6 @@ local function startPlan(goal, prefetch, roaming)
             while node.parent do reverse[#reverse + 1] = node.p; node = node.parent end
             for i = #reverse, 1, -1 do raw[#raw + 1] = reverse[i] end
             local result, from, index = {}, pos, 1
-            -- The provisional step may have moved us since the search began.
             local nearest = math.huge
             for i, point in ipairs(raw) do
                 local d = flatDistance(from, point)
@@ -703,7 +656,6 @@ local function startPlan(goal, prefetch, roaming)
             local first = true
             while index <= #raw do
                 if cancelSearch then navTask = nil; return end
-                -- Bounded lookahead, each trace yields to the planner budget.
                 local chosen
                 if not first then chosen = index end
                 for candidate = math.min(#raw, index + 3), first and index or index + 1, -1 do
@@ -750,7 +702,6 @@ local function startPlan(goal, prefetch, roaming)
                             local cost = n.g + C.cell * (diagonal and 1.41421356237 or 1) + math.abs(node.p.z - n.p.z) * 2
                                 + math.max(0, memoryValue("C" .. cellKey(node.p), timer.curtime()) - 2) * 16
                             if cost < node.g then
-                                -- Mid-edge footprint: do not connect nodes across a gap.
                                 if corridor(n.p, node.p) then
                                     node.g, node.parent = cost, n
                                     local cross = direction.x * (node.p.y - origin.y) - direction.y * (node.p.x - origin.x)
@@ -765,7 +716,6 @@ local function startPlan(goal, prefetch, roaming)
             end
             coroutine.yield()
         end
-        -- A bounded search may still make useful progress toward a distant goal.
         if chunk and flatDistance(best.p, destination) < flatDistance(origin, destination) - C.cell then
             finish(best)
             return
@@ -773,7 +723,6 @@ local function startPlan(goal, prefetch, roaming)
         navTask = nil
         nextPlan = timer.curtime() + 2 -- bound expensive retries, not local movement
         if needGlobal then
-            -- A bounded A* miss is not a reason to stand still for two seconds.
             needGlobal, avoidance.active = false, true
             avoidance.side = -avoidance.side
             avoidance.lockedUntil = timer.curtime() + C.avoidLock
@@ -783,18 +732,15 @@ local function startPlan(goal, prefetch, roaming)
         end
     end)
 end
-
 timer.create("planner", C.navTick, 0, function()
-    if not navTask and not steerTask then return end
+    if debugWanted or (not navTask and not steerTask) then return end
     local budget = math.min(SEARCH_BUDGET, cpuMax() * 0.15)
     local stop = cpuUsed() + budget
-    -- Each resume does at most one trace (or a small heap/graph operation).
     for _ = 1, C.navSlices do
         if (not navTask and not steerTask) or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
         if steerTask then steerTask() else navTask() end
     end
 end)
-
 local upperSquared, lowerSquared = C.upper * C.upper, C.lower * C.lower
 local function solveIK(hip, foot, poleX, poleY)
     local dx, dy, dz = foot.x - hip.x, foot.y - hip.y, foot.z - hip.z
@@ -814,7 +760,6 @@ local function solveIK(hip, foot, poleX, poleY)
     local bend = math.sqrt(math.max(0, upperSquared - along * along) / squared)
     local knee = Vector(hip.x + nx * along + bx * bend,
         hip.y + ny * along + by * bend, hip.z + nz * along + bz * bend)
-    -- Keep reachable planted feet exact: no floating point drift/fidget steps.
     local endPoint = foot
     if raw ~= distance then endPoint = Vector(hip.x + nx * distance, hip.y + ny * distance, hip.z + nz * distance) end
     return knee, endPoint
@@ -861,7 +806,6 @@ local function drawRig(a, force)
     end
 end
 refreshRig = drawRig
-
 local function resetStance(p, angle, settle)
     cancelSearch, route, step, nextPlan = true, nil, nil, 0
     resetSteering()
@@ -871,7 +815,6 @@ local function resetStance(p, angle, settle)
     companion, nextIdle, lookYaw = false, timer.curtime() + 1, nil
     pos, yaw = p, angle.y
     if settle then
-        -- Freeze before reading terrain: an unfrozen dropped chip must not fall.
         body:setFrozen(true)
         body:getPhysicsObject():setVelocity(zero)
         local tr = trace.line(p + up * 24, p - up * 1024, filter)
@@ -890,7 +833,6 @@ local function resetStance(p, angle, settle)
     dirty = true
     drawRig(a)
 end
-
 local function updateJump(dt, now)
     local a = Angle(0, yaw, 0)
     if jump.phase == "prepare" then
@@ -904,7 +846,6 @@ local function updateJump(dt, now)
             return
         end
         pos = candidate
-        -- Feet stay planted while the leg links compress.
         moveBody(pos, a)
         drawRig(a)
         if t == 1 then jump.phase, jump.elapsed = "flight", 0 end
@@ -945,7 +886,6 @@ local function updateJump(dt, now)
     moveBody(pos, a)
     drawRig(a)
     if nextT == 1 or (jump.returning and nextT == 0) then
-        -- A reversed arc ends compressed at takeoff, then rises smoothly to stance.
         jump.landed = jump.returning and jump.from or jump.to
         if jump.returning then
             jump.phase, jump.elapsed = "settle", C.jumpSettle * 0.5
@@ -956,15 +896,13 @@ local function updateJump(dt, now)
         end
     end
 end
-
-
 -- ==================== БАШНЯ / WIRE ====================
 local outputCache, aimFilter, aimFilterAt = {}, {}, 0
 local noEntity, turretPose = entity(-1), {}
 local function output(name, value)
     if outputCache[name] ~= value then wire.ports[name], outputCache[name] = value, value end
 end
-stopFire = function() output("Fire", 0); output("Aimed", 0); turret.fire = 0 end
+stopFire = function() output("Fire", 0); output("Aimed", 0); turret.fire, turret.lockSince = 0, nil end
 connectGun = function(ent)
     stopFire()
     local ok, err = pcall(function()
@@ -1059,8 +997,6 @@ local function editTurret()
     end
     refreshTurret()
 end
--- Fire connection alone can select and mount a weapon. Multiple destinations
--- are intentionally disarmed: one controller owns one active gun.
 timer.create("gunLink", 0.25, 0, function()
     if not turret.ready then return end
     local ok, destinations = pcall(wire.getOutputTargets, body, "Fire")
@@ -1072,7 +1008,7 @@ timer.create("gunLink", 0.25, 0, function()
     if not selected and #destinations == 1 and destinations[1].Name == Settings.Weapon.trigger then
         selected = destinations[1].Entity
     end
-    if not turret.setup then
+    if not turret.setup and not debugWanted then
         if selected and selected:isValid() then attach("Gun", selected)
         elseif bindings.Gun then detach("Gun") end
     end
@@ -1111,15 +1047,17 @@ end)
 timer.create("turret", 0.05, 0, function()
     if not turret.ready then return end
     local now = timer.curtime()
-    if turret.wantSetup ~= turret.setup then
+    local editing = debugWanted or turret.wantSetup
+    if editing ~= turret.setup then
         local canChange = true
         for _, name in ipairs({"Gun", "TurretProp"}) do
             local b = bindings[name]
             if b and b.ent:isValid() and b.ent:isPlayerHolding() then canChange = false end
         end
-        if canChange then setSetup(turret.wantSetup) end
+        if canChange then setSetup(editing) end
     end
     if turret.setup then stopFire(); editTurret(); return end
+    if debugWanted then stopFire(); return end
     refreshTurret()
     local weapon = bindings.Gun
     local gun = weapon and weapon.ent
@@ -1128,7 +1066,7 @@ timer.create("turret", 0.05, 0, function()
     if safe then turret.target, turret.scan = nil, nil; stopFire(); output("Target", noEntity); return end
     local muzzle = gun:localToWorld(Settings.Weapon.muzzle)
     if now >= turret.nextScan and not turret.scan then
-        turret.nextScan = now + 0.25
+        turret.nextScan = now + Settings.Weapon.scanInterval
         turret.scan, turret.scanIndex = {}, 1
         for _, candidate in ipairs(find.inSphere(muzzle, Settings.Weapon.range, usable)) do
             local d = (candidate:getPos() - muzzle):getLengthSqr()
@@ -1168,9 +1106,10 @@ timer.create("turret", 0.05, 0, function()
     local direction = (point - muzzle):getNormalized()
     local aimed = gun:getAngles():getForward():dot(direction) >= math.cos(math.rad(Settings.Weapon.tolerance))
         and visible(target, muzzle, point, now)
-    output("Target", target); output("Aimed", aimed and 1 or 0); output("Fire", aimed and 1 or 0)
+    if aimed then turret.lockSince = turret.lockSince or now else turret.lockSince = nil end
+    local firing = aimed and now - turret.lockSince >= Settings.Weapon.lockTime
+    output("Target", target); output("Aimed", aimed and 1 or 0); output("Fire", firing and 1 or 0)
 end)
-
 local nextPart = 0
 timer.create("build", 0.1, 0, function()
     if not hologram.canSpawn() then return end
@@ -1181,7 +1120,6 @@ timer.create("build", 0.1, 0, function()
         or part == 2 and Vector(C.lower, 3.5 * C.rigScale, 3.5 * C.rigScale)
         or part == 3 and Vector(8, 8, 8) * C.rigScale or Vector(7, 7, 4) * C.rigScale)
     entity:setColor(part == 1 and Color(235, 175, 30) or Color(35, 40, 45))
-    -- World-space visuals: no inherited scale, stale local transforms or cascade deletion.
     leg.parts[part], anchors[leg.name .. suffixes[part]] = entity, entity
     local frame = {p = pos, a = zeroAngle}
     frames[leg.name .. suffixes[part]], leg.frames[part] = frame, frame
@@ -1202,12 +1140,12 @@ timer.create("build", 0.1, 0, function()
     end
     drawRig(a)
     ready = true
+    debugWanted = Settings.Customize.enabled or (type(wire.ports.Debug) == "number" and wire.ports.Debug ~= 0)
     hold = wire.ports.Hold ~= 0
     setHidden(wire.ports.HideRig ~= 0)
     for name in pairs(anchors) do attach(name, requested[name] or wire.ports[name]) end
     lastTime = timer.curtime()
 end)
-
 local function nearbyDecision(goal, now)
     if route or navTask or now < nextIdle then return end
     if lookYaw and math.abs(math.angleDifference(lookYaw, yaw)) > 1 and now < lookUntil + 2 then return end
@@ -1220,10 +1158,8 @@ local function nearbyDecision(goal, now)
     local candidate = pos + Angle(0, heading, 0):getForward() * C.roamStep
     local radial = flatDistance(candidate, goal)
     if radial > math.max(C.roamRadius, distance - 20) or radial < 65 then return end
-    -- Idle walks use ONLY short checked corridors, no A*, jumps or running.
     startPlan(candidate, false, true)
 end
-
 timer.create("walk", C.tick, 0, function()
     if not ready then return end
     local now = timer.curtime()
@@ -1238,9 +1174,30 @@ timer.create("walk", C.tick, 0, function()
     end
     rebuildFilter()
     local actual = body:getPos()
+    if debugWanted then
+        local angle = Angle(0, body:getAngles().y, 0)
+        if not debugActive or (actual - pos):getLengthSqr() > 0.001
+            or math.abs(math.angleDifference(angle.y, yaw)) > 0.01 then
+            resetStance(actual, angle, false)
+            navTask, steerTask, route, jump, step, routeJump = nil, nil, nil, nil, nil, nil
+            companion, settling, lookYaw, yawRate, moveSpeed = false, false, nil, 0, 0
+            for _, leg in ipairs(legs) do
+                leg.foot = world(Vector(leg.home.x, leg.home.y * Settings.Customize.stanceWidth, leg.home.z), pos, angle)
+            end
+            body:setAngles(angle); drawRig(angle, true)
+        end
+        debugActive, recover = true, false
+        if not body:isPlayerHolding() and not body:isFrozen() then
+            body:setFrozen(true); bodyPhysics:setVelocity(zero)
+        end
+        return
+    elseif debugActive then
+        debugActive = false
+        resetStance(actual, body:getAngles(), true)
+        return
+    end
     local physicallyHeld = body:isPlayerHolding()
     if physicallyHeld or held then
-        -- isPlayerHolding covers missed pickup events; drop hook clears held.
         resetStance(actual, body:getAngles(), false)
         recover = true
         return
@@ -1310,7 +1267,6 @@ timer.create("walk", C.tick, 0, function()
         turned = true
         local newYaw = turnToward(desiredYaw, C.turnSpeed, C.turnAcceleration, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
-        -- Rotate independently: a missing foothold must not prevent turning away.
         if routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
             local landing = support(routeJump.to, false)
             if landing and math.abs(landing.z - routeJump.to.z) < 4 then
@@ -1337,7 +1293,6 @@ timer.create("walk", C.tick, 0, function()
             local candidate = pos + delta * fraction
             local safe = true
             if now >= nextSupport then
-                -- Revalidate terrain ahead against moved/deleted props.
                 local ahead = pos + delta * math.min(1, math.max(24, moveSpeed * 0.2) / planar)
                 safe = support(ahead, false) ~= nil
                 nextSupport = now + C.supportInterval
@@ -1372,7 +1327,6 @@ timer.create("walk", C.tick, 0, function()
             local home = world(leg.home, pos, a)
             leg.targetHome = home
             local x, y = leg.foot.x - home.x, leg.foot.y - home.y
-            -- Terrain height is NOT stance error: slopes used to cause endless idle steps.
             leg.stanceError = x * x + y * y
             if leg.stanceError > threshold * threshold then
                 errors[leg.group], needed = errors[leg.group] + leg.stanceError, true
@@ -1404,5 +1358,4 @@ timer.create("walk", C.tick, 0, function()
     end
     if movingPose then moveBody(pos, a) end
     drawRig(a, forceRig)
-
 end)
