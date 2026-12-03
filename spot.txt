@@ -5,6 +5,7 @@
 -- Wire: Gun ENTITY — оружие; Fire NORMAL -> вход спуска пушки.
 -- Достаточно соединить Fire с пушкой: единственная подключённая пушка определяется автоматически.
 -- TurretProp/PitchProp ENTITY — декор башни; выходы TurretYaw/TurretPitch/GunMount ENTITY — кости.
+-- HideMounts=1 скрывает кубы-крепления; Mounts.enabled=false вообще не создаёт их.
 -- Debug=1: неподвижная монтажная поза + Setup; выключает навигацию, поиск целей и огонь.
 -- Setup=1: робот паркуется, огонь выключен. Физганом двигайте TurretProp и Gun отдельно.
 -- Setup=0: после отпускания физгана крепления восстанавливаются. Safe=1 запрещает огонь.
@@ -13,6 +14,7 @@
 -- Hold=1 паркует робота, HideRig=1 скрывает каркас. Кости ног: FL/FR/RL/RR + Upper/Lower/Knee/Foot.
 -- ==================== НАСТРОЙКИ ====================
 local Settings = {
+    Mounts = {enabled = true, visible = true}, -- 16 физических кубов; false экономит лимит пропов
     Customize = {enabled = false, stanceWidth = 1.25}, -- монтажная поза, или вход Debug=1
     -- Размеры каркаса (модель чипа и ваши пропы не масштабируются)
     Chassis = {scale = 0.70, width = 0.60},
@@ -74,6 +76,7 @@ local pos, yaw = body:getPos(), body:getAngles().y
 local legs, anchors, bindings, requested = {}, {Body = body}, {}, {}
 local frames = {Body = {p = pos, a = Angle(0, yaw, 0)}}
 local slotLeg, refreshRig = {}, nil
+local mounts, mountsVisible = {}, Settings.Mounts.visible
 local turret = {nodes = {}, ready = false, setup = false, wantSetup = false, safe = false,
     yaw = 0, pitch = 0, nextScan = 0, fire = 0, rootPos = Settings.Turret.position,
     rootAng = Settings.Turret.angles, gunPos = Settings.Weapon.position, gunAng = Settings.Weapon.angles}
@@ -93,7 +96,7 @@ local h = C.halfWidth
 local hullMin, hullMax = Vector(-h, -h, -C.height + 5 * C.rigScale), Vector(h, h, 16 * C.rigScale)
 local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
 local directions = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}, {1, 1}, {-1, 1}, {-1, -1}, {1, -1}}
-local portNames, portTypes = {"Hold", "HideRig", "Body"}, {"NORMAL", "NORMAL", "ENTITY"}
+local portNames, portTypes = {"Hold", "HideRig", "HideMounts", "Body"}, {"NORMAL", "NORMAL", "NORMAL", "ENTITY"}
 local suffixes = {"Upper", "Lower", "Knee", "Foot"}
 for i, spec in ipairs({{1, 1, 1, "FL"}, {-1, -1, 1, "RR"}, {1, -1, 2, "FR"}, {-1, 1, 2, "RL"}}) do
     local leg = {
@@ -153,6 +156,12 @@ local function rebuildFilter()
         if binding.ent:isValid() then filter[#filter + 1] = binding.ent end
     end
     for _, node in ipairs(turret.nodes) do filter[#filter + 1] = node end
+    for _, mount in pairs(mounts) do
+        if mount:isValid() then
+            filter[#filter + 1] = mount
+            for _, child in ipairs(mount:getChildren()) do filter[#filter + 1] = child end
+        end
+    end
     filterDirty = false
 end
 local function detach(name)
@@ -207,8 +216,7 @@ local function attach(name, ent)
         if name == "Gun" or name == "TurretProp" or name == "PitchProp" then
             frame = {p = anchor:getPos(), a = anchor:getAngles()}
         end
-        anchor:setPos(frame.p)
-        anchor:setAngles(frame.a)
+        if not slotLeg[name] then anchor:setPos(frame.p); anchor:setAngles(frame.a) end
         ent:setPos(frame.p)
         ent:setAngles(frame.a)
         ent:setParent(anchor)
@@ -280,6 +288,11 @@ hook.add("input", "ports", function(name, value)
     elseif name == "GunOffset" then turret.gunPos = Settings.Weapon.position + value
     elseif name == "TurretAngles" then turret.rootAng = Settings.Turret.angles + value
     elseif name == "GunAngles" then turret.gunAng = Settings.Weapon.angles + value
+    elseif name == "HideMounts" then
+        mountsVisible = Settings.Mounts.visible and value == 0
+        for _, mount in pairs(mounts) do
+            if mount:isValid() then mount:setColor(Color(70, 190, 255, mountsVisible and 150 or 0)) end
+        end
     elseif name == "HideRig" then
         if ready then setHidden(value ~= 0) end
     else
@@ -312,6 +325,16 @@ end)
 hook.add("removed", "release", function()
     if stopFire then pcall(stopFire) end
     for name in pairs(bindings) do detach(name) end
+    for _, mount in pairs(mounts) do
+        if mount:isValid() then
+            for _, child in ipairs(mount:getChildren()) do
+                pcall(function()
+                    local p, a = child:getPos(), child:getAngles()
+                    child:setParent(nil); child:setPos(p); child:setAngles(a)
+                end)
+            end
+        end
+    end
 end)
 local rotationYaw, rotationCos, rotationSin
 local function basis(y)
@@ -765,20 +788,17 @@ end
 local function placePart(leg, index, p, a)
     local frame = leg.frames[index]
     frame.p = p
-    if a then frame.a, frame.angleDirty = a, true end
-    if hidden and not bindings[leg.keys[index]] then return end
-    if not frame.drawnP or (p - frame.drawnP):getLengthSqr() > 0.01 then
-        leg.parts[index]:setPos(p)
-        frame.drawnP = p
+    if a then frame.a = a end
+    if hidden and not bindings[leg.keys[index]] and not leg.hasMounts then return end
+    -- Same interpolated parent as the processor: no world-space hologram lag.
+    local lp, la = worldToLocal(p, frame.a, pos, Angle(0, yaw, 0))
+    if not frame.drawnP or (lp - frame.drawnP):getLengthSqr() > 0.000001 then
+        leg.parts[index]:setLocalPos(lp); frame.drawnP = lp
     end
-    if frame.angleDirty or not frame.drawnA then
-        local angle = frame.a
-        if not frame.drawnA or math.abs(math.angleDifference(angle.p, frame.drawnA.p)) > 0.15
-            or math.abs(math.angleDifference(angle.y, frame.drawnA.y)) > 0.15 then
-            leg.parts[index]:setAngles(angle)
-            frame.drawnA = angle
-        end
-        frame.angleDirty = false
+    if not frame.drawnA or math.abs(math.angleDifference(la.p, frame.drawnA.p)) > 0.05
+        or math.abs(math.angleDifference(la.y, frame.drawnA.y)) > 0.05
+        or math.abs(math.angleDifference(la.r, frame.drawnA.r)) > 0.05 then
+        leg.parts[index]:setLocalAngles(la); frame.drawnA = la
     end
 end
 local function drawRig(a, force)
@@ -788,7 +808,7 @@ local function drawRig(a, force)
     for _, leg in ipairs(legs) do
         local poseChanged = force or not leg.posePos or (pos - leg.posePos):getLengthSqr() > 0.000001
             or leg.poseYaw ~= yaw or not leg.poseFoot or (leg.foot - leg.poseFoot):getLengthSqr() > 0.000001
-        if (not hidden or force or leg.boundCount > 0) and poseChanged then
+        if (not hidden or force or leg.boundCount > 0 or leg.hasMounts) and poseChanged then
             local levelAngle = (force or leg.rigYaw ~= yaw) and a or nil
             local hip = world(leg.hip, pos, a)
             local knee, foot = solveIK(hip, leg.foot, poleX, poleY)
@@ -921,6 +941,12 @@ local function aimIgnored(now)
     for _, leg in ipairs(legs) do for _, node in ipairs(leg.parts) do aimFilter[#aimFilter + 1] = node end end
     for _, node in ipairs(turret.nodes) do aimFilter[#aimFilter + 1] = node end
     for _, binding in pairs(bindings) do if binding.ent:isValid() then aimFilter[#aimFilter + 1] = binding.ent end end
+    for _, mount in pairs(mounts) do
+        if mount:isValid() then
+            aimFilter[#aimFilter + 1] = mount
+            for _, child in ipairs(mount:getChildren()) do aimFilter[#aimFilter + 1] = child end
+        end
+    end
     return aimFilter -- owner deliberately NOT ignored: do not shoot through owner
 end
 local function visible(target, from, point, now)
@@ -1120,6 +1146,7 @@ timer.create("build", 0.1, 0, function()
         or part == 2 and Vector(C.lower, 3.5 * C.rigScale, 3.5 * C.rigScale)
         or part == 3 and Vector(8, 8, 8) * C.rigScale or Vector(7, 7, 4) * C.rigScale)
     entity:setColor(part == 1 and Color(235, 175, 30) or Color(35, 40, 45))
+    entity:setParent(body)
     leg.parts[part], anchors[leg.name .. suffixes[part]] = entity, entity
     local frame = {p = pos, a = zeroAngle}
     frames[leg.name .. suffixes[part]], leg.frames[part] = frame, frame
@@ -1147,11 +1174,17 @@ timer.create("build", 0.1, 0, function()
     motion.lastTime = timer.curtime()
 end)
 local function nearbyDecision(goal, now)
+    if motion.lookYaw then
+        if math.abs(math.angleDifference(motion.lookYaw, yaw)) > 0.1 or math.abs(motion.yawRate) > 0.1 then return end
+        motion.lookYaw, motion.nextIdle = nil, now + math.random(2, 4)
+        return
+    end
     if motion.route or motion.navTask or now < motion.nextIdle then return end
-    if motion.lookYaw and math.abs(math.angleDifference(motion.lookYaw, yaw)) > 1 and now < motion.lookUntil + 2 then return end
     motion.nextIdle = now + math.random(3, 6)
-    motion.lookYaw, motion.lookUntil = yaw + math.random(-100, 100), now + 1.8
-    if math.random() < 0.35 then return end
+    if math.random() < 0.5 then
+        motion.lookYaw, motion.lookUntil = yaw + math.random(-100, 100), now + 2
+        return
+    end
     local distance = flatDistance(pos, goal)
     local heading = distance > C.roamRadius - 30 and (goal - pos):getAngle().y + math.random(-45, 45)
         or math.random(0, 359)
@@ -1350,6 +1383,10 @@ timer.create("walk", C.tick, 0, function()
     if not changed and not motion.step and not motion.settling then return end
     local a = Angle(0, yaw, 0)
     if not motion.step then
+        local duration = math.max(C.tick * 1.5, math.min(C.stepTime, 25 * C.rigScale / math.max(motion.moveSpeed, 65)))
+        local lead = (pos - previousPos) * ((duration + C.tick) / math.max(dt, 0.001))
+        local leadLength = lead:getLength()
+        if leadLength > 28 * C.rigScale then lead = lead * (28 * C.rigScale / leadLength) end
         local threshold = movingPose and (motion.running and 16 * C.rigScale or C.stepDistance) or C.restDistance
         local errors, needed = {0, 0}, false
         for _, leg in ipairs(legs) do
@@ -1366,13 +1403,13 @@ timer.create("walk", C.tick, 0, function()
             local entries = {}
             for _, leg in ipairs(legs) do
                 if leg.group == motion.group and (movingPose or leg.stanceError > C.restDistance * C.restDistance) then
-                    local target = ground(leg.targetHome)
+                    local target = ground(leg.targetHome + lead)
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
             if #entries > 0 then
-                motion.step = {start = now, entries = entries,
-                    duration = math.max(C.tick * 1.5, math.min(C.stepTime, 25 * C.rigScale / math.max(motion.moveSpeed, 65)))}
+                motion.step = {start = now - dt, entries = entries,
+                    duration = duration}
             else motion.settling = false end -- no safe replant: keep the existing support, don't fidget
         elseif not movingPose then motion.settling = false end
     end
@@ -1387,4 +1424,39 @@ timer.create("walk", C.tick, 0, function()
     end
     if movingPose then moveBody(pos, a) end
     drawRig(a, forceRig)
+end)
+
+-- Дополнительные кости выбираются обычным parenting tool; декор сохраняет заданный вами сдвиг.
+local mountSlots = {"Body", "TurretProp", "PitchProp", "Gun"}
+for _, leg in ipairs(legs) do
+    for _, suffix in ipairs({"Upper", "Lower", "Foot"}) do mountSlots[#mountSlots + 1] = leg.name .. suffix end
+end
+local mountIndex = 1
+timer.create("mountBuild", 0.2, 0, function()
+    if not Settings.Mounts.enabled then timer.remove("mountBuild"); return end
+    local name = mountSlots[mountIndex]
+    if not name then timer.remove("mountBuild"); return end
+    local anchor = anchors[name]
+    if not ready or not turret.ready or not anchor or not anchor:isValid() then return end
+    mountsVisible = Settings.Mounts.visible and wire.ports.HideMounts == 0
+    if not prop.canSpawn() then return end
+    local node
+    local ok, err = pcall(function()
+        node = prop.create(anchor:getPos(), anchor:getAngles(), cube, true)
+        node:setParent(anchor); node:setLocalPos(zero); node:setLocalAngles(zeroAngle)
+        node:setNocollideAll(true); node:disablePhysgun(true)
+        node:setColor(Color(70, 190, 255, mountsVisible and 150 or 0))
+    end)
+    if not ok then
+        if node and node:isValid() then node:remove() end
+        print("Mounts: " .. tostring(err) .. "; выключите Mounts.enabled или разрешите спавн пропов")
+        timer.remove("mountBuild"); return
+    end
+    mounts[name], filterDirty = node, true
+    if slotLeg[name] then slotLeg[name].hasMounts = true; dirty = true end
+    mountIndex = mountIndex + 1
+end)
+timer.create("mountFilter", 1, 0, function()
+    if not Settings.Mounts.enabled then timer.remove("mountFilter"); return end
+    filterDirty = true -- parenting tool can add/remove cosmetic children outside Wire
 end)
