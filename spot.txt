@@ -81,20 +81,13 @@ local debugWanted, debugActive = Settings.Customize.enabled, false
 local held, recover = false, false
 local filter, filterDirty = {body, pilot}, true
 local ready, hold, hidden, dirty = false, false, false, true
-local route, routeIndex, navTask, planGoal = nil, 1, nil, nil
-local cancelSearch = false
-local steerTask, steerEpoch, nextSense = nil, 0, 0
-local needGlobal, followAnchor = false, nil
+local motion = {routeIndex = 1, cancelSearch = false, steerEpoch = 0, nextSense = 0, needGlobal = false,
+    nextPlan = 0, nextSupport = 0, lastTime = timer.curtime(), group = 1, settling = true,
+    yawRate = 0, running = false, moveSpeed = 0, nextJump = 0, companion = false, nextIdle = 0, lookUntil = 0}
 local avoidance = {active = false, side = 1, lockedUntil = 0, clearCount = 0, progress = 0}
 local fan = {40, 65, 90, 120, 155, 180}
 local memory, memoryQueue, memoryHead, memoryTail = {}, {}, 1, 0
 local lastCell = nil
-local nextPlan, nextSupport, lastTime = 0, 0, timer.curtime()
-local group, step = 1, nil
-local settling, yawRate = true, 0
-local running, moveSpeed, jump, routeJump = false, 0, nil, nil
-local nextJump = 0
-local companion, nextIdle, lookYaw, lookUntil = false, 0, nil, 0
 local h = C.halfWidth
 local hullMin, hullMax = Vector(-h, -h, -C.height + 5 * C.rigScale), Vector(h, h, 16 * C.rigScale)
 local samples = {{0, 0}, {-h, -h}, {-h, h}, {h, -h}, {h, h}}
@@ -145,9 +138,9 @@ local function edgeKey(p, bearing)
     return "E" .. cellKey(p) .. ":" .. math.floor((bearing % 360) / 30)
 end
 local function resetSteering()
-    steerEpoch, nextSense = steerEpoch + 1, 0
+    motion.steerEpoch, motion.nextSense = motion.steerEpoch + 1, 0
     avoidance.active, avoidance.clearCount = false, 0
-    needGlobal, followAnchor = false, nil
+    motion.needGlobal, motion.followAnchor = false, nil
 end
 local function rebuildFilter()
     if not filterDirty then return end
@@ -229,7 +222,7 @@ local function attach(name, ent)
         if slotLeg[name] then slotLeg[name].boundCount = slotLeg[name].boundCount + 1 end
         filterDirty = true
         if name == "Gun" and connectGun then connectGun(ent) end
-        cancelSearch, route, nextPlan = true, nil, 0
+        motion.cancelSearch, motion.route, motion.nextPlan = true, nil, 0
     else
         pcall(function()
             ent:setParent(nil)
@@ -272,7 +265,7 @@ end
 hook.add("input", "ports", function(name, value)
     if name == "Hold" then
         hold = value ~= 0
-        if hold then cancelSearch, route = true, nil; resetSteering() end
+        if hold then motion.cancelSearch, motion.route = true, nil; resetSteering() end
     elseif name == "Debug" then
         debugWanted = Settings.Customize.enabled or value ~= 0
         if debugWanted and stopFire then stopFire() end
@@ -294,7 +287,7 @@ hook.add("input", "ports", function(name, value)
     end
 end)
 hook.add("onphysgunpickup", "pickup", function(_, ent)
-    if ent == body then held, cancelSearch, route, step = true, true, nil, nil; resetSteering() end
+    if ent == body then held, motion.cancelSearch, motion.route, motion.step = true, true, nil, nil; resetSteering() end
 end)
 hook.add("physgundrop", "drop", function(_, ent)
     if turret.setup then
@@ -335,10 +328,10 @@ local function turnToward(target, rate, acceleration, dt)
     local error = math.angleDifference(target, yaw)
     local desired = math.min(rate, math.sqrt(2 * acceleration * math.abs(error)))
         * (error < 0 and -1 or 1)
-    yawRate = yawRate + math.clamp(desired - yawRate, -acceleration * dt, acceleration * dt)
-    local amount = yawRate * dt
+    motion.yawRate = motion.yawRate + math.clamp(desired - motion.yawRate, -acceleration * dt, acceleration * dt)
+    local amount = motion.yawRate * dt
     if math.abs(error) < 0.05 or (amount * error >= 0 and math.abs(amount) >= math.abs(error)) then
-        yawRate = 0
+        motion.yawRate = 0
         return yaw + error
     end
     return yaw + amount
@@ -368,7 +361,7 @@ local function corridor(a, b)
     if not clear(a, b, true) then return false end
     local count = math.max(1, math.ceil((b - a):getLength() / 32))
     for i = 1, count - 1 do
-        if cancelSearch then return false end
+        if motion.cancelSearch then return false end
         if not support(a + (b - a) * (i / count), true) then return false end
     end
     return true
@@ -410,7 +403,7 @@ local function jumpLanding(origin, goal)
     if distance < 150 then return end
     local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / distance
     for length = 128, math.min(C.jumpRange, distance - C.followDistance + 32), 64 do
-        if cancelSearch then return end
+        if motion.cancelSearch then return end
         local landing = support(origin + direction * length, true)
         if landing and math.abs(landing.z - origin.z) <= STEP_HEIGHT then
             for _, height in ipairs({C.jumpLow, C.jumpHeight}) do
@@ -418,7 +411,7 @@ local function jumpLanding(origin, goal)
                 if not clear(origin, last, true) then break end
                 local slices = math.max(16, math.ceil(length / 12))
                 for i = 1, slices do
-                    if cancelSearch then return end
+                    if motion.cancelSearch then return end
                     local point = arcPoint(origin, landing, i / slices, height)
                     if not clear(last, point, true) then valid = false; break end
                     last = point
@@ -430,45 +423,45 @@ local function jumpLanding(origin, goal)
 end
 local function localSegment(a, raw, epoch)
     if not clear(a, raw, true) then return nil, "obstacle" end
-    if epoch ~= steerEpoch then return end
+    if epoch ~= motion.steerEpoch then return end
     local endpoint = support(raw, true)
     if not endpoint then return nil, "ground" end
-    if epoch ~= steerEpoch then return end
+    if epoch ~= motion.steerEpoch then return end
     local count = math.max(1, math.ceil(flatDistance(a, endpoint) / 32))
     for i = 1, count - 1 do
-        if epoch ~= steerEpoch then return end
+        if epoch ~= motion.steerEpoch then return end
         if not support(a + (endpoint - a) * (i / count), true) then return nil, "ground" end
     end
     if math.abs(endpoint.z - raw.z) > 1 and not clear(a, endpoint, true) then return end
-    if epoch == steerEpoch then return endpoint end
+    if epoch == motion.steerEpoch then return endpoint end
 end
 local function senseAhead(goal, now)
-    if steerTask or jump or routeJump or held or needGlobal then return end
-    local remaining = route and route[routeIndex] and flatDistance(pos, route[routeIndex]) or 0
-    if now < nextSense and remaining > math.max(48, moveSpeed * 0.2) then return end
-    nextSense = now + C.senseInterval
-    local origin, epoch = pos, steerEpoch
+    if motion.steerTask or motion.jump or motion.routeJump or held or motion.needGlobal then return end
+    local remaining = motion.route and motion.route[motion.routeIndex] and flatDistance(pos, motion.route[motion.routeIndex]) or 0
+    if now < motion.nextSense and remaining > math.max(48, motion.moveSpeed * 0.2) then return end
+    motion.nextSense = now + C.senseInterval
+    local origin, epoch = pos, motion.steerEpoch
     local target = goal
-    local globalRoute = route and route.global
-    local cached = route and route[routeIndex] and (globalRoute or route.steering)
-        and remaining > math.max(64, moveSpeed * (avoidance.active and 0.4 or 0.25))
+    local globalRoute = motion.route and motion.route.global
+    local cached = motion.route and motion.route[motion.routeIndex] and (globalRoute or motion.route.steering)
+        and remaining > math.max(64, motion.moveSpeed * (avoidance.active and 0.4 or 0.25))
     if globalRoute and not avoidance.active then cached = true end
-    if cached then target = route[routeIndex] end
+    if cached then target = motion.route[motion.routeIndex] end
     local distance = flatDistance(origin, target)
     if distance < 4 then return end
     local direction = Vector(target.x - origin.x, target.y - origin.y, 0) / distance
     local heading = direction:getAngle().y
-    local length = math.clamp(60 + moveSpeed * C.lookTime, 80, 208)
+    local length = math.clamp(60 + motion.moveSpeed * C.lookTime, 80, 208)
     if cached then length = math.min(length, distance)
     elseif not avoidance.active then length = math.min(length, math.max(24, distance - C.followDistance)) end
-    steerTask = coroutine.wrap(function()
+    motion.steerTask = coroutine.wrap(function()
         local function valid()
-            return epoch == steerEpoch and not hold and not companion and not held and not jump
+            return epoch == motion.steerEpoch and not hold and not motion.companion and not held and not motion.jump
         end
         local function publish(point)
             if not valid() then return end
-            route, routeIndex, routeJump = {point}, 1, nil
-            route.steering = true
+            motion.route, motion.routeIndex, motion.routeJump = {point}, 1, nil
+            motion.route.steering = true
         end
         local function run()
             if cached then
@@ -477,19 +470,19 @@ local function senseAhead(goal, now)
             if not valid() then return end
             direction = Vector(goal.x - origin.x, goal.y - origin.y, 0):getNormalized()
             heading = direction:getAngle().y
-            length = math.clamp(60 + moveSpeed * C.lookTime, 80, 208)
+            length = math.clamp(60 + motion.moveSpeed * C.lookTime, 80, 208)
             local direct, reason = localSegment(origin, origin + direction * length, epoch)
             if not valid() then return end
             local clock = timer.curtime()
-            if not direct and reason == "ground" and not avoidance.active and clock >= nextJump then
-                route = nil
+            if not direct and reason == "ground" and not avoidance.active and clock >= motion.nextJump then
+                motion.route = nil
                 origin = pos
                 local landing, height = jumpLanding(origin, goal)
-                nextJump = timer.curtime() + 0.8
+                motion.nextJump = timer.curtime() + 0.8
                 if not valid() then return end
                 if landing then
-                    route, routeIndex = {landing}, 1
-                    routeJump = {from = origin, to = landing, height = height}
+                    motion.route, motion.routeIndex = {landing}, 1
+                    motion.routeJump = {from = origin, to = landing, height = height}
                     return
                 end
             end
@@ -513,7 +506,7 @@ local function senseAhead(goal, now)
                     avoidance.visits[cell] = (avoidance.visits[cell] or 0) + 1
                     avoidance.visitCount = (avoidance.visitCount or 0) + 1
                     if avoidance.visits[cell] >= 3 then
-                        needGlobal, cancelSearch, nextPlan = true, true, clock
+                        motion.needGlobal, motion.cancelSearch, motion.nextPlan = true, true, clock
                         return
                     end
                     if avoidance.visitCount > 128 then avoidance.visits, avoidance.visitCount = {}, 0 end
@@ -528,7 +521,7 @@ local function senseAhead(goal, now)
                         if not valid() then return end
                         if exit then
                             avoidance.active, avoidance.clearCount = false, 0
-                            cancelSearch = true
+                            motion.cancelSearch = true
                             publish(exit)
                             return
                         end
@@ -543,7 +536,7 @@ local function senseAhead(goal, now)
                     if clearBeyond then publish(direct); return end
                 end
                 if clock - avoidance.progress > C.stuckTime then
-                    needGlobal, cancelSearch, nextPlan = true, true, clock
+                    motion.needGlobal, motion.cancelSearch, motion.nextPlan = true, true, clock
                     return
                 end
             end
@@ -587,16 +580,16 @@ local function senseAhead(goal, now)
                 publish(best.p)
                 return
             end
-            if valid() then needGlobal, cancelSearch, nextPlan = true, true, timer.curtime() end
+            if valid() then motion.needGlobal, motion.cancelSearch, motion.nextPlan = true, true, timer.curtime() end
         end
         run()
-        steerTask = nil
+        motion.steerTask = nil
     end)
 end
 local function startPlan(goal, prefetch, roaming)
     local origin = pos
-    cancelSearch = false
-    planGoal = goal
+    motion.cancelSearch = false
+    motion.planGoal = goal
     local distance = flatDistance(origin, goal)
     local chunk = distance > C.horizon
     local destination = goal
@@ -605,25 +598,25 @@ local function startPlan(goal, prefetch, roaming)
         destination = origin + direction * C.horizon
     end
     local tolerance = chunk and C.cell * 0.75 or C.followDistance
-    if not prefetch then route, routeIndex, routeJump = nil, 1, nil end
-    navTask = coroutine.wrap(function()
+    if not prefetch then motion.route, motion.routeIndex, motion.routeJump = nil, 1, nil end
+    motion.navTask = coroutine.wrap(function()
         local direction = Vector(goal.x - origin.x, goal.y - origin.y, 0) / math.max(distance, 0.001)
         local probe = roaming and goal or origin + direction * math.min(C.directStep, math.max(0, distance - C.followDistance))
         local landing = support(probe, true)
-        if landing and corridor(origin, landing) and not cancelSearch then
-            route, routeIndex, routeJump = {landing}, 1, nil
-            route.direct, route.roam, route.global = not roaming, roaming, not roaming
-            needGlobal = false
-            navTask = nil
+        if landing and corridor(origin, landing) and not motion.cancelSearch then
+            motion.route, motion.routeIndex, motion.routeJump = {landing}, 1, nil
+            motion.route.direct, motion.route.roam, motion.route.global = not roaming, roaming, not roaming
+            motion.needGlobal = false
+            motion.navTask = nil
             return
         end
-        if prefetch or roaming or cancelSearch then navTask = nil; return end
-        if timer.curtime() >= nextJump then
+        if prefetch or roaming or motion.cancelSearch then motion.navTask = nil; return end
+        if timer.curtime() >= motion.nextJump then
             local target, height = jumpLanding(origin, goal)
-            if target and not cancelSearch then
-                route, routeIndex, routeJump = {target}, 1, {from = origin, to = target, height = height}
-                avoidance.active, needGlobal = false, false
-                navTask = nil
+            if target and not motion.cancelSearch then
+                motion.route, motion.routeIndex, motion.routeJump = {target}, 1, {from = origin, to = target, height = height}
+                avoidance.active, motion.needGlobal = false, false
+                motion.navTask = nil
                 return
             end
         end
@@ -632,10 +625,10 @@ local function startPlan(goal, prefetch, roaming)
         for _, side in ipairs({1, -1}) do
             local offset = Angle(0, heading + side * 70, 0):getForward() * 80
             local candidate = support(origin + offset, true)
-            if cancelSearch then navTask = nil; return end
+            if motion.cancelSearch then motion.navTask = nil; return end
             if candidate and corridor(origin, candidate) then
-                route, routeIndex, routeJump = {candidate}, 1, nil
-                route.temporary, route.global, sideChoice = true, true, side
+                motion.route, motion.routeIndex, motion.routeJump = {candidate}, 1, nil
+                motion.route.temporary, motion.route.global, sideChoice = true, true, side
                 break
             end
         end
@@ -655,27 +648,27 @@ local function startPlan(goal, prefetch, roaming)
             end
             local first = true
             while index <= #raw do
-                if cancelSearch then navTask = nil; return end
+                if motion.cancelSearch then motion.navTask = nil; return end
                 local chosen
                 if not first then chosen = index end
                 for candidate = math.min(#raw, index + 3), first and index or index + 1, -1 do
                     if corridor(from, raw[candidate]) then chosen = candidate; break end
                 end
-                if not chosen then navTask, nextPlan = nil, timer.curtime() + 0.1; return end
+                if not chosen then motion.navTask, motion.nextPlan = nil, timer.curtime() + 0.1; return end
                 result[#result + 1], from, index = raw[chosen], raw[chosen], chosen + 1
                 first = false
             end
-            if not cancelSearch and needGlobal and #result > 0 then
-                route, routeIndex = result, 1
-                route.global = true
-                needGlobal, avoidance.active = false, false
+            if not motion.cancelSearch and motion.needGlobal and #result > 0 then
+                motion.route, motion.routeIndex = result, 1
+                motion.route.global = true
+                motion.needGlobal, avoidance.active = false, false
                 avoidance.clearCount = 0
-                nextSense = timer.curtime() + 0.3
+                motion.nextSense = timer.curtime() + 0.3
             end
-            navTask = nil
+            motion.navTask = nil
         end
         while #heap > 0 and expanded < C.searchNodes do
-            if cancelSearch then navTask = nil; return end
+            if motion.cancelSearch then motion.navTask = nil; return end
             local item = pop(heap)
             local n = item.node
             if not n.closed and item.g == n.g then
@@ -687,7 +680,7 @@ local function startPlan(goal, prefetch, roaming)
                     return
                 end
                 for _, d in ipairs(directions) do
-                    if cancelSearch then navTask = nil; return end
+                    if motion.cancelSearch then motion.navTask = nil; return end
                     local x, y = n.x + d[1], n.y + d[2]
                     if math.abs(x) <= C.gridRadius and math.abs(y) <= C.gridRadius then
                         local key = x .. ":" .. y
@@ -720,25 +713,25 @@ local function startPlan(goal, prefetch, roaming)
             finish(best)
             return
         end
-        navTask = nil
-        nextPlan = timer.curtime() + 2 -- bound expensive retries, not local movement
-        if needGlobal then
-            needGlobal, avoidance.active = false, true
+        motion.navTask = nil
+        motion.nextPlan = timer.curtime() + 2 -- bound expensive retries, not local movement
+        if motion.needGlobal then
+            motion.needGlobal, avoidance.active = false, true
             avoidance.side = -avoidance.side
             avoidance.lockedUntil = timer.curtime() + C.avoidLock
             avoidance.progress, avoidance.progressPos = timer.curtime(), pos
             avoidance.visits, avoidance.visitCount, avoidance.cell = {}, 0, nil
-            nextSense = timer.curtime()
+            motion.nextSense = timer.curtime()
         end
     end)
 end
 timer.create("planner", C.navTick, 0, function()
-    if debugWanted or (not navTask and not steerTask) then return end
+    if debugWanted or (not motion.navTask and not motion.steerTask) then return end
     local budget = math.min(SEARCH_BUDGET, cpuMax() * 0.15)
     local stop = cpuUsed() + budget
     for _ = 1, C.navSlices do
-        if (not navTask and not steerTask) or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
-        if steerTask then steerTask() else navTask() end
+        if (not motion.navTask and not motion.steerTask) or cpuUsed() >= stop or cpuUsed() > cpuMax() * 0.55 then break end
+        if motion.steerTask then motion.steerTask() else motion.navTask() end
     end
 end)
 local upperSquared, lowerSquared = C.upper * C.upper, C.lower * C.lower
@@ -807,12 +800,12 @@ local function drawRig(a, force)
 end
 refreshRig = drawRig
 local function resetStance(p, angle, settle)
-    cancelSearch, route, step, nextPlan = true, nil, nil, 0
+    motion.cancelSearch, motion.route, motion.step, motion.nextPlan = true, nil, nil, 0
     resetSteering()
     memory, memoryQueue, memoryHead, memoryTail, lastCell = {}, {}, 1, 0, nil
-    jump, routeJump, moveSpeed = nil, nil, 0
-    settling, yawRate = true, 0
-    companion, nextIdle, lookYaw = false, timer.curtime() + 1, nil
+    motion.jump, motion.routeJump, motion.moveSpeed = nil, nil, 0
+    motion.settling, motion.yawRate = true, 0
+    motion.companion, motion.nextIdle, motion.lookYaw = false, timer.curtime() + 1, nil
     pos, yaw = p, angle.y
     if settle then
         body:setFrozen(true)
@@ -835,63 +828,63 @@ local function resetStance(p, angle, settle)
 end
 local function updateJump(dt, now)
     local a = Angle(0, yaw, 0)
-    if jump.phase == "prepare" then
-        jump.elapsed = math.min(C.jumpPrepare, jump.elapsed + dt)
-        local t = jump.elapsed / C.jumpPrepare
+    if motion.jump.phase == "prepare" then
+        motion.jump.elapsed = math.min(C.jumpPrepare, motion.jump.elapsed + dt)
+        local t = motion.jump.elapsed / C.jumpPrepare
         local compression = C.jumpCrouch * t * t * (3 - 2 * t)
-        local candidate = jump.from - up * compression
+        local candidate = motion.jump.from - up * compression
         if not clear(pos, candidate, false) then
-            jump, routeJump, route, dirty = nil, nil, nil, true
-            nextJump, nextPlan = now + 0.6, now
+            motion.jump, motion.routeJump, motion.route, dirty = nil, nil, nil, true
+            motion.nextJump, motion.nextPlan = now + 0.6, now
             return
         end
         pos = candidate
         moveBody(pos, a)
         drawRig(a)
-        if t == 1 then jump.phase, jump.elapsed = "flight", 0 end
+        if t == 1 then motion.jump.phase, motion.jump.elapsed = "flight", 0 end
         return
     end
-    if jump.phase == "settle" then
-        jump.elapsed = math.min(C.jumpSettle, jump.elapsed + dt)
-        local t = jump.elapsed / C.jumpSettle
+    if motion.jump.phase == "settle" then
+        motion.jump.elapsed = math.min(C.jumpSettle, motion.jump.elapsed + dt)
+        local t = motion.jump.elapsed / C.jumpSettle
         local compression = C.jumpCrouch * math.sin(math.pi * t) ^ 2
-        local candidate = jump.landed - up * compression
+        local candidate = motion.jump.landed - up * compression
         if clear(pos, candidate, false) then pos = candidate end
         moveBody(pos, a)
         drawRig(a)
         if t == 1 then
-            pos = jump.landed
-            jump, routeJump, route, step, dirty = nil, nil, nil, nil, true
-            nextJump, nextPlan = now + 0.5, now
+            pos = motion.jump.landed
+            motion.jump, motion.routeJump, motion.route, motion.step, dirty = nil, nil, nil, nil, true
+            motion.nextJump, motion.nextPlan = now + 0.5, now
         end
         return
     end
-    local nextT = math.clamp(jump.t + (jump.returning and -1 or 1) * dt / jump.duration, 0, 1)
-    if nextT == 1 and not jump.returning then
-        local landing = support(jump.to, false)
-        if not landing or math.abs(landing.z - jump.to.z) > 4 then
-            jump.returning = true
+    local nextT = math.clamp(motion.jump.t + (motion.jump.returning and -1 or 1) * dt / motion.jump.duration, 0, 1)
+    if nextT == 1 and not motion.jump.returning then
+        local landing = support(motion.jump.to, false)
+        if not landing or math.abs(landing.z - motion.jump.to.z) > 4 then
+            motion.jump.returning = true
             return
         end
     end
-    local candidate = arcPoint(jump.from, jump.to, nextT, jump.height)
-    if not clear(pos, candidate, false) then jump.returning = true; return end
-    pos, jump.t = candidate, nextT
+    local candidate = arcPoint(motion.jump.from, motion.jump.to, nextT, motion.jump.height)
+    if not clear(pos, candidate, false) then motion.jump.returning = true; return end
+    pos, motion.jump.t = candidate, nextT
     local liftBlend = math.min(1, nextT * 4)
     liftBlend = liftBlend * liftBlend * (3 - 2 * liftBlend)
     for i, leg in ipairs(legs) do
         local target = world(leg.home, pos, a) + up * (12 * math.sin(nextT * math.pi) ^ 2)
-        leg.foot = jump.feet[i] + (target - jump.feet[i]) * liftBlend
+        leg.foot = motion.jump.feet[i] + (target - motion.jump.feet[i]) * liftBlend
     end
     moveBody(pos, a)
     drawRig(a)
-    if nextT == 1 or (jump.returning and nextT == 0) then
-        jump.landed = jump.returning and jump.from or jump.to
-        if jump.returning then
-            jump.phase, jump.elapsed = "settle", C.jumpSettle * 0.5
-        else jump.phase, jump.elapsed = "settle", 0 end
+    if nextT == 1 or (motion.jump.returning and nextT == 0) then
+        motion.jump.landed = motion.jump.returning and motion.jump.from or motion.jump.to
+        if motion.jump.returning then
+            motion.jump.phase, motion.jump.elapsed = "settle", C.jumpSettle * 0.5
+        else motion.jump.phase, motion.jump.elapsed = "settle", 0 end
         for _, leg in ipairs(legs) do
-            local home = world(leg.home, jump.landed, a)
+            local home = world(leg.home, motion.jump.landed, a)
             leg.foot = ground(home) or home
         end
     end
@@ -1061,7 +1054,7 @@ timer.create("turret", 0.05, 0, function()
     refreshTurret()
     local weapon = bindings.Gun
     local gun = weapon and weapon.ent
-    local safe = not Settings.Weapon.enabled or turret.safe or turret.wantSetup or held or recover or jump
+    local safe = not Settings.Weapon.enabled or turret.safe or turret.wantSetup or held or recover or motion.jump
         or not pilot:isValid() or not pilot:isAlive() or not gun or not gun:isValid() or not turret.linkValid
     if safe then turret.target, turret.scan = nil, nil; stopFire(); output("Target", noEntity); return end
     local muzzle = gun:localToWorld(Settings.Weapon.muzzle)
@@ -1144,13 +1137,13 @@ timer.create("build", 0.1, 0, function()
     hold = wire.ports.Hold ~= 0
     setHidden(wire.ports.HideRig ~= 0)
     for name in pairs(anchors) do attach(name, requested[name] or wire.ports[name]) end
-    lastTime = timer.curtime()
+    motion.lastTime = timer.curtime()
 end)
 local function nearbyDecision(goal, now)
-    if route or navTask or now < nextIdle then return end
-    if lookYaw and math.abs(math.angleDifference(lookYaw, yaw)) > 1 and now < lookUntil + 2 then return end
-    nextIdle = now + math.random(3, 6)
-    lookYaw, lookUntil = yaw + math.random(-100, 100), now + 1.8
+    if motion.route or motion.navTask or now < motion.nextIdle then return end
+    if motion.lookYaw and math.abs(math.angleDifference(motion.lookYaw, yaw)) > 1 and now < motion.lookUntil + 2 then return end
+    motion.nextIdle = now + math.random(3, 6)
+    motion.lookYaw, motion.lookUntil = yaw + math.random(-100, 100), now + 1.8
     if math.random() < 0.35 then return end
     local distance = flatDistance(pos, goal)
     local heading = distance > C.roamRadius - 30 and (goal - pos):getAngle().y + math.random(-45, 45)
@@ -1166,8 +1159,8 @@ local function updateBodyState(actual)
         if not debugActive or (actual - pos):getLengthSqr() > 0.001
             or math.abs(math.angleDifference(angle.y, yaw)) > 0.01 then
             resetStance(actual, angle, false)
-            navTask, steerTask, route, jump, step, routeJump = nil, nil, nil, nil, nil, nil
-            companion, settling, lookYaw, yawRate, moveSpeed = false, false, nil, 0, 0
+            motion.navTask, motion.steerTask, motion.route, motion.jump, motion.step, motion.routeJump = nil, nil, nil, nil, nil, nil
+            motion.companion, motion.settling, motion.lookYaw, motion.yawRate, motion.moveSpeed = false, false, nil, 0, 0
             for _, leg in ipairs(legs) do
                 leg.foot = world(Vector(leg.home.x, leg.home.y * Settings.Customize.stanceWidth, leg.home.z), pos, angle)
             end
@@ -1200,11 +1193,11 @@ timer.create("walk", C.tick, 0, function()
     if not ready then return end
     local now = timer.curtime()
     local previousPos, previousYaw = pos, yaw
-    local dt = math.min(now - lastTime, 0.1)
-    lastTime = now
+    local dt = math.min(now - motion.lastTime, 0.1)
+    motion.lastTime = now
     if not pilot:isValid() then
-        cancelSearch, route = true, nil
-        if steerTask or avoidance.active then resetSteering() end
+        motion.cancelSearch, motion.route = true, nil
+        if motion.steerTask or avoidance.active then resetSteering() end
         for name in pairs(bindings) do detach(name) end
         return
     end
@@ -1215,117 +1208,117 @@ timer.create("walk", C.tick, 0, function()
     local distance = flatDistance(pos, goal)
     local awake = not hold and not turret.setup and not turret.wantSetup and pilot:isAlive()
     if not awake then
-        cancelSearch, route = true, nil
-        if avoidance.active or steerTask then resetSteering() end
+        motion.cancelSearch, motion.route = true, nil
+        if avoidance.active or motion.steerTask then resetSteering() end
     end
-    if distance > C.runStart then running = true elseif distance < C.runStop then running = false end
-    if jump then updateJump(dt, now); return end
-    local near = awake and not avoidance.active and not needGlobal
-        and (companion and distance <= C.followResume or distance <= C.nearRadius)
-    if near ~= companion then
-        companion, cancelSearch, route, routeJump = near, true, nil, nil
-        nextIdle, nextPlan, lookYaw = now + 0.6, now, nil
+    if distance > C.runStart then motion.running = true elseif distance < C.runStop then motion.running = false end
+    if motion.jump then updateJump(dt, now); return end
+    local near = awake and not avoidance.active and not motion.needGlobal
+        and (motion.companion and distance <= C.followResume or distance <= C.nearRadius)
+    if near ~= motion.companion then
+        motion.companion, motion.cancelSearch, motion.route, motion.routeJump = near, true, nil, nil
+        motion.nextIdle, motion.nextPlan, motion.lookYaw = now + 0.6, now, nil
         resetSteering()
     end
-    if companion then
-        running = false
-        if route and route.roam and flatDistance(route[#route], goal) > C.roamRadius + 20 then
-            route, cancelSearch = nil, true
+    if motion.companion then
+        motion.running = false
+        if motion.route and motion.route.roam and flatDistance(motion.route[#motion.route], goal) > C.roamRadius + 20 then
+            motion.route, motion.cancelSearch = nil, true
         end
         nearbyDecision(goal, now)
     end
-    if awake and not companion then
-        if not followAnchor or (not avoidance.active and flatDistance(goal, followAnchor) > C.goalSlack)
-            or flatDistance(goal, followAnchor) > C.goalRetarget then
-            followAnchor = goal
+    if awake and not motion.companion then
+        if not motion.followAnchor or (not avoidance.active and flatDistance(goal, motion.followAnchor) > C.goalSlack)
+            or flatDistance(goal, motion.followAnchor) > C.goalRetarget then
+            motion.followAnchor = goal
         end
-        senseAhead(followAnchor, now)
-        if needGlobal and not navTask and not steerTask and now >= nextPlan then
-            startPlan(followAnchor)
-            nextPlan = now + 0.1
+        senseAhead(motion.followAnchor, now)
+        if motion.needGlobal and not motion.navTask and not motion.steerTask and now >= motion.nextPlan then
+            startPlan(motion.followAnchor)
+            motion.nextPlan = now + 0.1
         end
     end
     local forceRig = dirty
     local changed = dirty
     local turned = false
     dirty = false
-    if companion and not route and lookYaw and (now < lookUntil or math.abs(math.angleDifference(lookYaw, yaw)) > 0.1) then
+    if motion.companion and not motion.route and motion.lookYaw and (now < motion.lookUntil or math.abs(math.angleDifference(motion.lookYaw, yaw)) > 0.1) then
         turned = true
-        local newYaw = turnToward(lookYaw, 35, 180, dt)
+        local newYaw = turnToward(motion.lookYaw, 35, 180, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
-    if awake and not companion and not avoidance.active and (navTask or steerTask) and not route and distance > C.followDistance then
+    if awake and not motion.companion and not avoidance.active and (motion.navTask or motion.steerTask) and not motion.route and distance > C.followDistance then
         local angle = (goal - pos):getAngle().y
         turned = true
         local newYaw = turnToward(angle, C.turnSpeed, C.turnAcceleration, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
     end
-    if route and route[routeIndex] then
-        while route[routeIndex + 1] and flatDistance(pos, route[routeIndex]) < 4 do
-            routeIndex = routeIndex + 1
+    if motion.route and motion.route[motion.routeIndex] then
+        while motion.route[motion.routeIndex + 1] and flatDistance(pos, motion.route[motion.routeIndex]) < 4 do
+            motion.routeIndex = motion.routeIndex + 1
         end
-        local target = route[routeIndex]
+        local target = motion.route[motion.routeIndex]
         local delta = target - pos
         local planar = flatDistance(pos, target)
         local desiredYaw = planar > 0.01 and delta:getAngle().y or yaw
         turned = true
         local newYaw = turnToward(desiredYaw, C.turnSpeed, C.turnAcceleration, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
-        if routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
-            local landing = support(routeJump.to, false)
-            if landing and math.abs(landing.z - routeJump.to.z) < 4 then
-                jump = {from = pos, to = routeJump.to, t = 0, height = routeJump.height,
+        if motion.routeJump and math.abs(math.angleDifference(desiredYaw, yaw)) < 20 then
+            local landing = support(motion.routeJump.to, false)
+            if landing and math.abs(landing.z - motion.routeJump.to.z) < 4 then
+                motion.jump = {from = pos, to = motion.routeJump.to, t = 0, height = motion.routeJump.height,
                     phase = "prepare", elapsed = 0, feet = {},
-                    duration = math.clamp(flatDistance(pos, routeJump.to) / C.jumpSpeed, 0.48, 0.85)}
-                for i, leg in ipairs(legs) do jump.feet[i] = leg.foot end
-                step, moveSpeed, yawRate = nil, 0, 0
+                    duration = math.clamp(flatDistance(pos, motion.routeJump.to) / C.jumpSpeed, 0.48, 0.85)}
+                for i, leg in ipairs(legs) do motion.jump.feet[i] = leg.foot end
+                motion.step, motion.moveSpeed, motion.yawRate = nil, 0, 0
                 updateJump(dt, now)
-            else route, routeJump, nextPlan = nil, nil, now + 0.2 end
+            else motion.route, motion.routeJump, motion.nextPlan = nil, nil, now + 0.2 end
             return
         end
         if planar < 4 then
-            routeIndex = routeIndex + 1
-            if not route[routeIndex] then
-                if route.roam then nextIdle, lookUntil, lookYaw = now + math.random(2, 5), now + 1.5, yaw + math.random(-90, 90) end
-                route = nil
+            motion.routeIndex = motion.routeIndex + 1
+            if not motion.route[motion.routeIndex] then
+                if motion.route.roam then motion.nextIdle, motion.lookUntil, motion.lookYaw = now + math.random(2, 5), now + 1.5, yaw + math.random(-90, 90) end
+                motion.route = nil
             end
         elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 110 then
-            local speed = companion and C.roamSpeed or (running and C.sprint or C.speed)
-            moveSpeed = math.min(speed, moveSpeed + C.acceleration * dt)
+            local speed = motion.companion and C.roamSpeed or (motion.running and C.sprint or C.speed)
+            motion.moveSpeed = math.min(speed, motion.moveSpeed + C.acceleration * dt)
             local turnScale = math.max(0.25, 1 - math.abs(math.angleDifference(desiredYaw, yaw)) / 160)
-            local fraction = math.min(1, moveSpeed * turnScale * dt / planar)
+            local fraction = math.min(1, motion.moveSpeed * turnScale * dt / planar)
             local candidate = pos + delta * fraction
             local safe = true
-            if now >= nextSupport then
-                local ahead = pos + delta * math.min(1, math.max(24, moveSpeed * 0.2) / planar)
+            if now >= motion.nextSupport then
+                local ahead = pos + delta * math.min(1, math.max(24, motion.moveSpeed * 0.2) / planar)
                 safe = support(ahead, false) ~= nil
-                nextSupport = now + C.supportInterval
+                motion.nextSupport = now + C.supportInterval
             end
             if safe and clear(pos, candidate, false) then
                 pos, changed = candidate, true
             else
                 remember(edgeKey(pos, desiredYaw), 2, now)
-                route, cancelSearch, nextPlan = nil, true, now
-                steerEpoch, nextSense = steerEpoch + 1, now
+                motion.route, motion.cancelSearch, motion.nextPlan = nil, true, now
+                motion.steerEpoch, motion.nextSense = motion.steerEpoch + 1, now
             end
         end
-        if not companion and distance < C.followDistance then route = nil end
+        if not motion.companion and distance < C.followDistance then motion.route = nil end
     end
     local cell = cellKey(pos)
     if cell ~= lastCell then remember("C" .. cell, 1, now); lastCell = cell end
-    if not route then moveSpeed = 0 end
-    if not turned and math.abs(yawRate) > 0.01 then
-        yawRate = yawRate + math.clamp(-yawRate, -C.turnAcceleration * dt, C.turnAcceleration * dt)
-        yaw = yaw + yawRate * dt
+    if not motion.route then motion.moveSpeed = 0 end
+    if not turned and math.abs(motion.yawRate) > 0.01 then
+        motion.yawRate = motion.yawRate + math.clamp(-motion.yawRate, -C.turnAcceleration * dt, C.turnAcceleration * dt)
+        yaw = yaw + motion.yawRate * dt
         changed = true
     end
     local movingPose = (pos - previousPos):getLengthSqr() > 0.000001
         or math.abs(math.angleDifference(yaw, previousYaw)) > 0.001
-    if movingPose then settling = true end
-    if not changed and not step and not settling then return end
+    if movingPose then motion.settling = true end
+    if not changed and not motion.step and not motion.settling then return end
     local a = Angle(0, yaw, 0)
-    if not step then
-        local threshold = movingPose and (running and 16 * C.rigScale or C.stepDistance) or C.restDistance
+    if not motion.step then
+        local threshold = movingPose and (motion.running and 16 * C.rigScale or C.stepDistance) or C.restDistance
         local errors, needed = {0, 0}, false
         for _, leg in ipairs(legs) do
             local home = world(leg.home, pos, a)
@@ -1337,28 +1330,28 @@ timer.create("walk", C.tick, 0, function()
             end
         end
         if needed then
-            if errors[group] == 0 then group = 3 - group end
+            if errors[motion.group] == 0 then motion.group = 3 - motion.group end
             local entries = {}
             for _, leg in ipairs(legs) do
-                if leg.group == group and (movingPose or leg.stanceError > C.restDistance * C.restDistance) then
+                if leg.group == motion.group and (movingPose or leg.stanceError > C.restDistance * C.restDistance) then
                     local target = ground(leg.targetHome)
                     if target then entries[#entries + 1] = {leg = leg, from = leg.foot, to = target} end
                 end
             end
             if #entries > 0 then
-                step = {start = now, entries = entries,
-                    duration = math.max(C.tick * 1.5, math.min(C.stepTime, 25 * C.rigScale / math.max(moveSpeed, 65)))}
-            else settling = false end -- no safe replant: keep the existing support, don't fidget
-        elseif not movingPose then settling = false end
+                motion.step = {start = now, entries = entries,
+                    duration = math.max(C.tick * 1.5, math.min(C.stepTime, 25 * C.rigScale / math.max(motion.moveSpeed, 65)))}
+            else motion.settling = false end -- no safe replant: keep the existing support, don't fidget
+        elseif not movingPose then motion.settling = false end
     end
-    if step then
-        local t = math.clamp((now - step.start) / step.duration, 0, 1)
+    if motion.step then
+        local t = math.clamp((now - motion.step.start) / motion.step.duration, 0, 1)
         local smooth = t * t * (3 - 2 * t)
         local lift = up * (16 * C.stepLift * t * t * (1 - t) * (1 - t))
-        for _, e in ipairs(step.entries) do
+        for _, e in ipairs(motion.step.entries) do
             e.leg.foot = t == 1 and e.to or e.from + (e.to - e.from) * smooth + lift
         end
-        if t == 1 then step, group, settling = nil, 3 - group, true end
+        if t == 1 then motion.step, motion.group, motion.settling = nil, 3 - motion.group, true end
     end
     if movingPose then moveBody(pos, a) end
     drawRig(a, forceRig)
