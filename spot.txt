@@ -1160,20 +1160,7 @@ local function nearbyDecision(goal, now)
     if radial > math.max(C.roamRadius, distance - 20) or radial < 65 then return end
     startPlan(candidate, false, true)
 end
-timer.create("walk", C.tick, 0, function()
-    if not ready then return end
-    local now = timer.curtime()
-    local previousPos, previousYaw = pos, yaw
-    local dt = math.min(now - lastTime, 0.1)
-    lastTime = now
-    if not pilot:isValid() then
-        cancelSearch, route = true, nil
-        if steerTask or avoidance.active then resetSteering() end
-        for name in pairs(bindings) do detach(name) end
-        return
-    end
-    rebuildFilter()
-    local actual = body:getPos()
+local function updateBodyState(actual)
     if debugWanted then
         local angle = Angle(0, body:getAngles().y, 0)
         if not debugActive or (actual - pos):getLengthSqr() > 0.001
@@ -1190,23 +1177,40 @@ timer.create("walk", C.tick, 0, function()
         if not body:isPlayerHolding() and not body:isFrozen() then
             body:setFrozen(true); bodyPhysics:setVelocity(zero)
         end
-        return
+        return true
     elseif debugActive then
         debugActive = false
         resetStance(actual, body:getAngles(), true)
-        return
+        return true
     end
     local physicallyHeld = body:isPlayerHolding()
     if physicallyHeld or held then
         resetStance(actual, body:getAngles(), false)
         recover = true
-        return
+        return true
     end
     if recover or (actual - pos):getLengthSqr() > 144 or not body:isFrozen() then
         recover = false
         resetStance(actual, body:getAngles(), true)
+        return true
+    end
+    return false
+end
+timer.create("walk", C.tick, 0, function()
+    if not ready then return end
+    local now = timer.curtime()
+    local previousPos, previousYaw = pos, yaw
+    local dt = math.min(now - lastTime, 0.1)
+    lastTime = now
+    if not pilot:isValid() then
+        cancelSearch, route = true, nil
+        if steerTask or avoidance.active then resetSteering() end
+        for name in pairs(bindings) do detach(name) end
         return
     end
+    rebuildFilter()
+    local actual = body:getPos()
+    if updateBodyState(actual) then return end
     local goal = pilot:getPos()
     local distance = flatDistance(pos, goal)
     local awake = not hold and not turret.setup and not turret.wantSetup and pilot:isAlive()
