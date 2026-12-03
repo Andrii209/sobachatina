@@ -12,27 +12,62 @@
 -- TurretOffset/GunOffset VECTOR, TurretAngles/GunAngles ANGLE — независимая настройка через Wire.
 -- NPC: только живые и враждебные владельцу; игроки из Whitelist не выбираются целью.
 -- Hold=1 паркует робота, HideRig=1 скрывает каркас. Кости ног: FL/FR/RL/RR + Upper/Lower/Knee/Foot.
--- ==================== НАСТРОЙКИ ====================
+-- ═══════════════════ НАСТРОЙКИ РОБОТА ═══════════════════
+-- true = включено, false = выключено. Координаты: X вперёд, Y влево, Z вверх.
 local Settings = {
-    Mounts = {enabled = true, visible = true}, -- 16 физических кубов; false экономит лимит пропов
-    Customize = {enabled = false, stanceWidth = 1.25}, -- монтажная поза, или вход Debug=1
-    -- Размеры каркаса (модель чипа и ваши пропы не масштабируются)
-    Chassis = {scale = 0.70, width = 0.60},
-    -- Скорость и поведение рядом с владельцем
-    Movement = {walk = 110, run = 200},
-    Companion = {near = 200, resume = 320, walkRadius = 190},
-    Combat = {enabled = true, speed = 155, stride = 130, interval = 0.8, keepDistance = 280},
-    -- Общий шарнир башни: X вперёд, Y влево, Z вверх, относительно чипа
-    Turret = {position = Vector(0, 0, 10), angles = Angle(0, 0, 0),
-        pitchPivot = Vector(3, 0, 5), yawSpeed = 90, pitchSpeed = 65,
-        elevationMin = -20, elevationMax = 70},
-    -- Белый список: точные ники (без учёта регистра), SteamID или SteamID64 строками.
+    -- ── 1. СБОРКА И ВНЕШНИЙ ВИД ──────────────────────────
+    Customize = {
+        enabled = false,       -- монтажная поза; также включается входом Debug=1
+        stanceWidth = 1.25     -- ширина постановки ног в монтажной позе
+    },
+    Mounts = {
+        enabled = true,        -- 16 физических кубов для parenting tool; расходуют лимит пропов
+        visible = true         -- видимость кубов; вход HideMounts=1 скрывает их
+    },
+    Chassis = {scale = 0.70, width = 0.60}, -- размеры каркаса, не ваших моделей/пропов
+
+    -- ── 2. ДВИЖЕНИЕ И ПОВЕДЕНИЕ РЯДОМ С ВЛАДЕЛЬЦЕМ ────
+    Movement = {walk = 110, run = 200},    -- скорости, единиц/сек
+    Companion = {
+        near = 200,            -- перейти в поведение рядом с владельцем
+        resume = 320,          -- снова догонять владельца
+        walkRadius = 190,      -- радиус случайных прогулок, если они включены
+        idleWalk = false,      -- случайные прогулки в мирное время
+        idleTurn = false       -- осматриваться корпусом; false = спокойная стойка
+    },
+    Combat = {
+        enabled = true,        -- боковые перебежки при видимой цели, независимо от idleWalk
+        speed = 155, stride = 130, interval = 0.8,
+        keepDistance = 280     -- желательная дистанция до врага, не выходя за радиус владельца
+    },
+
+    -- ── 3. БАШНЯ: РАСПОЛОЖЕНИЕ И СКОРОСТЬ ───────────────
+    Turret = {
+        position = Vector(0, 0, 10), angles = Angle(0, 0, 0), -- относительно чипа
+        pitchPivot = Vector(3, 0, 5),                        -- шарнир наклона
+        yawSpeed = 90, pitchSpeed = 65,                      -- градусов/сек
+        elevationMin = -20, elevationMax = 70                -- углы возвышения
+    },
+
+    -- ── 4. ОРУЖИЕ: КРЕПЛЕНИЕ, НАВЕДЕНИЕ И СПУСК ─────────
+    Weapon = {
+        position = Vector(12, 0, 0), angles = Angle(0, 0, 0), -- относительно шарнира наклона
+        muzzle = Vector(24, 0, 0), -- точка выстрела в координатах оружия; стреляет вдоль X
+        range = 1400, tolerance = 2, -- дальность и допустимая ошибка наведения в градусах
+        lockTime = 0.16,        -- секунд непрерывного прицеливания перед огнём
+        scanInterval = 0.3,    -- секунд между поисками цели
+        trigger = "Fire",      -- имя входа спуска на вашей пушке
+        autoWire = true,       -- автоматически соединять этот вход с выходом Fire чипа
+        enabled = true         -- разрешить работу оружия; Safe=1 временно запрещает огонь
+    },
+
+    -- ── 5. СВОИ ИГРОКИ: НЕ НАВОДИТЬСЯ И НЕ СТРЕЛЯТЬ ───
+    -- Владелец исключён всегда. Ники — целиком, без учёта регистра. ID надёжнее ников.
     -- Пример: names = {"Friend"}, steamIDs = {"STEAM_0:1:123456", "76561198000000000"}
-    Whitelist = {names = {}, steamIDs = {}},
-    -- Оружие: модель должна стрелять вдоль своей оси X.
-    Weapon = {position = Vector(12, 0, 0), angles = Angle(0, 0, 0),
-        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2, lockTime = 0.16, scanInterval = 0.3,
-        trigger = "Fire", autoWire = true, enabled = true}
+    Whitelist = {
+        names = {},
+        steamIDs = {}          -- SteamID и SteamID64 указывать в кавычках
+    }
 }
 -- ==================== ДВИЖОК (не настройки) ====================
 local STEP_HEIGHT, SEARCH_BUDGET = 18, 0.0003
@@ -1174,6 +1209,7 @@ timer.create("build", 0.1, 0, function()
     motion.lastTime = timer.curtime()
 end)
 local function nearbyDecision(goal, now)
+    if not Settings.Companion.idleWalk and not Settings.Companion.idleTurn then return end
     if motion.lookYaw then
         if math.abs(math.angleDifference(motion.lookYaw, yaw)) > 0.1 or math.abs(motion.yawRate) > 0.1 then return end
         motion.lookYaw, motion.nextIdle = nil, now + math.random(2, 4)
@@ -1181,7 +1217,7 @@ local function nearbyDecision(goal, now)
     end
     if motion.route or motion.navTask or now < motion.nextIdle then return end
     motion.nextIdle = now + math.random(3, 6)
-    if math.random() < 0.5 then
+    if Settings.Companion.idleTurn and (not Settings.Companion.idleWalk or math.random() < 0.5) then
         motion.lookYaw, motion.lookUntil = yaw + math.random(-100, 100), now + 2
         return
     end
@@ -1269,6 +1305,7 @@ timer.create("walk", C.tick, 0, function()
     end
     if distance > C.runStart then motion.running = true elseif distance < C.runStop then motion.running = false end
     if motion.jump then updateJump(dt, now); return end
+    if not awake or not Settings.Companion.idleTurn then motion.lookYaw = nil end
     local fighting = awake and Settings.Combat.enabled and usable(turret.target)
         and now - (turret.lastVisible or -100) < 0.6 and distance <= C.followResume
     if fighting ~= motion.fighting then
@@ -1306,7 +1343,7 @@ timer.create("walk", C.tick, 0, function()
     local changed = dirty
     local turned = false
     dirty = false
-    if motion.companion and not motion.route and motion.lookYaw and (now < motion.lookUntil or math.abs(math.angleDifference(motion.lookYaw, yaw)) > 0.1) then
+    if awake and Settings.Companion.idleTurn and motion.companion and not motion.route and motion.lookYaw and (now < motion.lookUntil or math.abs(math.angleDifference(motion.lookYaw, yaw)) > 0.1) then
         turned = true
         local newYaw = turnToward(motion.lookYaw, 35, 180, dt)
         if math.abs(math.angleDifference(newYaw, yaw)) > 0.01 then yaw, changed = newYaw, true end
@@ -1343,7 +1380,12 @@ timer.create("walk", C.tick, 0, function()
         if planar < 4 then
             motion.routeIndex = motion.routeIndex + 1
             if not motion.route[motion.routeIndex] then
-                if motion.route.roam then motion.nextIdle, motion.lookUntil, motion.lookYaw = now + math.random(2, 5), now + 1.5, yaw + math.random(-90, 90) end
+                if motion.route.roam then
+                    motion.nextIdle = now + math.random(2, 5)
+                    if Settings.Companion.idleTurn then
+                        motion.lookUntil, motion.lookYaw = now + 1.5, yaw + math.random(-90, 90)
+                    end
+                end
                 motion.route = nil
             end
         elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 110 then
@@ -1408,15 +1450,16 @@ timer.create("walk", C.tick, 0, function()
                 end
             end
             if #entries > 0 then
-                motion.step = {start = now - dt, entries = entries,
-                    duration = duration}
+                motion.step = {start = movingPose and now - dt or now, entries = entries,
+                    duration = movingPose and duration or 0.34,
+                    lift = movingPose and C.stepLift or math.min(C.stepLift, 2 * C.rigScale)}
             else motion.settling = false end -- no safe replant: keep the existing support, don't fidget
         elseif not movingPose then motion.settling = false end
     end
     if motion.step then
         local t = math.clamp((now - motion.step.start) / motion.step.duration, 0, 1)
         local smooth = t * t * (3 - 2 * t)
-        local lift = up * (16 * C.stepLift * t * t * (1 - t) * (1 - t))
+        local lift = up * (16 * motion.step.lift * t * t * (1 - t) * (1 - t))
         for _, e in ipairs(motion.step.entries) do
             e.leg.foot = t == 1 and e.to or e.from + (e.to - e.from) * smooth + lift
         end
