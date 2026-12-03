@@ -19,16 +19,17 @@ local Settings = {
     -- Скорость и поведение рядом с владельцем
     Movement = {walk = 110, run = 200},
     Companion = {near = 200, resume = 320, walkRadius = 190},
+    Combat = {enabled = true, speed = 155, stride = 130, interval = 0.8, keepDistance = 280},
     -- Общий шарнир башни: X вперёд, Y влево, Z вверх, относительно чипа
     Turret = {position = Vector(0, 0, 10), angles = Angle(0, 0, 0),
-        pitchPivot = Vector(3, 0, 5), yawSpeed = 60, pitchSpeed = 45,
+        pitchPivot = Vector(3, 0, 5), yawSpeed = 90, pitchSpeed = 65,
         elevationMin = -20, elevationMax = 70},
     -- Белый список: точные ники (без учёта регистра), SteamID или SteamID64 строками.
     -- Пример: names = {"Friend"}, steamIDs = {"STEAM_0:1:123456", "76561198000000000"}
     Whitelist = {names = {}, steamIDs = {}},
     -- Оружие: модель должна стрелять вдоль своей оси X.
     Weapon = {position = Vector(12, 0, 0), angles = Angle(0, 0, 0),
-        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2, lockTime = 0.35, scanInterval = 0.4,
+        muzzle = Vector(24, 0, 0), range = 1400, tolerance = 2, lockTime = 0.16, scanInterval = 0.3,
         trigger = "Fire", autoWire = true, enabled = true}
 }
 -- ==================== ДВИЖОК (не настройки) ====================
@@ -586,7 +587,7 @@ local function senseAhead(goal, now)
         motion.steerTask = nil
     end)
 end
-local function startPlan(goal, prefetch, roaming)
+local function startPlan(goal, prefetch, roaming, combat)
     local origin = pos
     motion.cancelSearch = false
     motion.planGoal = goal
@@ -606,11 +607,15 @@ local function startPlan(goal, prefetch, roaming)
         if landing and corridor(origin, landing) and not motion.cancelSearch then
             motion.route, motion.routeIndex, motion.routeJump = {landing}, 1, nil
             motion.route.direct, motion.route.roam, motion.route.global = not roaming, roaming, not roaming
+            motion.route.combat = combat or false
             motion.needGlobal = false
             motion.navTask = nil
             return
         end
-        if prefetch or roaming or motion.cancelSearch then motion.navTask = nil; return end
+        if prefetch or roaming or motion.cancelSearch then
+            if combat then motion.dodgeSide = -motion.dodgeSide end
+            motion.navTask = nil; return
+        end
         if timer.curtime() >= motion.nextJump then
             local target, height = jumpLanding(origin, goal)
             if target and not motion.cancelSearch then
@@ -1076,7 +1081,7 @@ timer.create("turret", 0.05, 0, function()
             turret.scanIndex = turret.scanIndex + 1
             if usable(candidate.ent) and visible(candidate.ent, muzzle, targetPoint(candidate.ent), now) then
                 if candidate.ent ~= turret.target then stopFire() end
-                turret.target, turret.scan = candidate.ent, nil
+                turret.target, turret.scan, turret.lastVisible = candidate.ent, nil, now
                 break
             end
         end
@@ -1097,8 +1102,10 @@ timer.create("turret", 0.05, 0, function()
     refreshTurret()
     muzzle = gun:localToWorld(Settings.Weapon.muzzle)
     local direction = (point - muzzle):getNormalized()
+    local clearShot = visible(target, muzzle, point, now)
+    if clearShot then turret.lastVisible = now end
     local aimed = gun:getAngles():getForward():dot(direction) >= math.cos(math.rad(Settings.Weapon.tolerance))
-        and visible(target, muzzle, point, now)
+        and clearShot
     if aimed then turret.lockSince = turret.lockSince or now else turret.lockSince = nil end
     local firing = aimed and now - turret.lockSince >= Settings.Weapon.lockTime
     output("Target", target); output("Aimed", aimed and 1 or 0); output("Fire", firing and 1 or 0)
@@ -1152,6 +1159,22 @@ local function nearbyDecision(goal, now)
     local radial = flatDistance(candidate, goal)
     if radial > math.max(C.roamRadius, distance - 20) or radial < 65 then return end
     startPlan(candidate, false, true)
+end
+local function combatDecision(now)
+    if motion.route or motion.navTask or motion.steerTask or now < (motion.nextDodge or 0) then return end
+    motion.nextDodge = now + Settings.Combat.interval
+    motion.dodgeSide = motion.dodgeSide or 1
+    motion.dodgeCount = (motion.dodgeCount or 0) + 1
+    if motion.dodgeCount % 3 == 0 then motion.dodgeSide = -motion.dodgeSide end
+    local delta = pos - turret.target:getPos()
+    local distance = math.sqrt(delta.x * delta.x + delta.y * delta.y)
+    local radial = distance > 1 and Vector(delta.x / distance, delta.y / distance, 0) or Angle(0, yaw, 0):getForward()
+    local retreat = math.clamp((Settings.Combat.keepDistance - distance) / 160, -0.25, 0.7)
+    local direction = (Vector(-radial.y, radial.x, 0) * motion.dodgeSide + radial * retreat):getNormalized()
+    local goal = pos + direction * Settings.Combat.stride
+    if flatDistance(goal, pilot:getPos()) <= C.followResume then
+        startPlan(goal, false, true, true)
+    else motion.dodgeSide = -motion.dodgeSide end
 end
 local function updateBodyState(actual)
     if debugWanted then
@@ -1213,7 +1236,14 @@ timer.create("walk", C.tick, 0, function()
     end
     if distance > C.runStart then motion.running = true elseif distance < C.runStop then motion.running = false end
     if motion.jump then updateJump(dt, now); return end
-    local near = awake and not avoidance.active and not motion.needGlobal
+    local fighting = awake and Settings.Combat.enabled and usable(turret.target)
+        and now - (turret.lastVisible or -100) < 0.6 and distance <= C.followResume
+    if fighting ~= motion.fighting then
+        motion.fighting, motion.cancelSearch, motion.route, motion.navTask = fighting, true, nil, nil
+        motion.lookYaw, motion.nextDodge = nil, now
+        resetSteering()
+    end
+    local near = fighting or awake and not avoidance.active and not motion.needGlobal
         and (motion.companion and distance <= C.followResume or distance <= C.nearRadius)
     if near ~= motion.companion then
         motion.companion, motion.cancelSearch, motion.route, motion.routeJump = near, true, nil, nil
@@ -1222,10 +1252,11 @@ timer.create("walk", C.tick, 0, function()
     end
     if motion.companion then
         motion.running = false
-        if motion.route and motion.route.roam and flatDistance(motion.route[#motion.route], goal) > C.roamRadius + 20 then
+        if motion.route and motion.route.roam and flatDistance(motion.route[#motion.route], goal)
+            > (fighting and C.followResume or C.roamRadius + 20) then
             motion.route, motion.cancelSearch = nil, true
         end
-        nearbyDecision(goal, now)
+        if fighting then combatDecision(now) else nearbyDecision(goal, now) end
     end
     if awake and not motion.companion then
         if not motion.followAnchor or (not avoidance.active and flatDistance(goal, motion.followAnchor) > C.goalSlack)
@@ -1283,7 +1314,8 @@ timer.create("walk", C.tick, 0, function()
                 motion.route = nil
             end
         elseif math.abs(math.angleDifference(desiredYaw, yaw)) < 110 then
-            local speed = motion.companion and C.roamSpeed or (motion.running and C.sprint or C.speed)
+            local speed = motion.route.combat and Settings.Combat.speed
+                or (motion.companion and C.roamSpeed or (motion.running and C.sprint or C.speed))
             motion.moveSpeed = math.min(speed, motion.moveSpeed + C.acceleration * dt)
             local turnScale = math.max(0.25, 1 - math.abs(math.angleDifference(desiredYaw, yaw)) / 160)
             local fraction = math.min(1, motion.moveSpeed * turnScale * dt / planar)
